@@ -16,7 +16,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_rustls::{TlsAcceptor, rustls::{self, pki_types::CertificateDer, ServerConfig as RustlsServerConfig}};
+use tokio_rustls::{TlsAcceptor, rustls::{pki_types::CertificateDer, ServerConfig as RustlsServerConfig}};
 
 const STREAM_QUEUE: usize = 64;
 const UDP_BUFFER: usize = 2048;
@@ -25,7 +25,8 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Handshake {
-    token: String,
+    username: String,
+    password: String,
     requested_ip: Option<Ipv4Addr>,
     client_name: String,
 }
@@ -42,7 +43,7 @@ struct HandshakeReply {
 struct ClientSession {
     ip: Ipv4Addr,
     id: u64,
-    transport: TransportKind,
+    _transport: TransportKind,
     stream_tx: Option<mpsc::Sender<Bytes>>,
     udp_addr: Option<SocketAddr>,
     last_seen: Instant,
@@ -108,14 +109,14 @@ async fn run_udp(bind: String, token: Option<String>, subnet: Ipv4Addr, prefix: 
         match packet.message_type {
             MessageType::HandshakeRequest => {
                 let Ok(handshake) = serde_json::from_slice::<Handshake>(&packet.body) else { continue };
-                if !matches_token(&token, &handshake.token) { continue; }
+                if !matches_token(&token, &format!("{}:{}", handshake.username, handshake.password)) { continue; }
                 let Ok(ip) = assigned_ip(peer.ip(), handshake.requested_ip, &sessions, max_clients) else { continue };
                 let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Udp };
                 let Ok(body) = serde_json::to_vec(&reply) else { continue };
                 let Ok(encoded) = Packet::new(MessageType::HandshakeResponse, body).encode() else { continue };
                 if socket.send_to(&encoded, peer).await.is_err() { continue; }
                 if let Ok(mut table) = sessions.lock() {
-                    table.insert(session_key(peer.ip()), ClientSession { ip, id: next_session_id(), transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
+                    table.insert(session_key(peer.ip()), ClientSession { ip, id: next_session_id(), _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
                 }
             }
             MessageType::Ping => {
@@ -168,7 +169,7 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, token: Option<Strin
     let first = read_stream_packet(&mut stream).await?;
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
-    if !matches_token(&token, &hello.token) { return Err(RelayError::Authentication); }
+    if !matches_token(&token, &format!("{}:{}", hello.username, hello.password)) { return Err(RelayError::Authentication); }
     let ip = assigned_ip(peer.ip(), hello.requested_ip, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tcp };
     write_stream_packet(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
@@ -176,7 +177,7 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, token: Option<Strin
     let (tx, mut rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
     let key = session_key(peer.ip());
     if let Ok(mut table) = sessions.lock() {
-        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), transport: TransportKind::Tcp, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
+        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), _transport: TransportKind::Tcp, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
     }
     let (mut reader, mut writer) = stream.into_split();
     let mut tasks = JoinSet::new();
@@ -299,15 +300,15 @@ where
     let first = read_stream_packet_generic(&mut stream).await?;
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
-    if !matches_token(&token, &hello.token) { return Err(RelayError::Authentication); }
+    if !matches_token(&token, &format!("{}:{}", hello.username, hello.password)) { return Err(RelayError::Authentication); }
     let ip = assigned_ip(peer.ip(), hello.requested_ip, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tls };
     write_stream_packet_generic(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
 
-    let (tx, mut rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
+    let (tx, _rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
     let key = session_key(peer.ip());
     if let Ok(mut table) = sessions.lock() {
-        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), transport: TransportKind::Tls, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
+        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), _transport: TransportKind::Tls, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
     }
     // Split not available generically; do sequential loop.
     loop {

@@ -3,7 +3,8 @@ use std::net::Ipv4Addr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeRequest {
-    pub token: String,
+    pub username: String,
+    pub password: String,
     pub requested_ip: Option<Ipv4Addr>,
     pub client_name: String,
     pub transports: Vec<TransportKind>,

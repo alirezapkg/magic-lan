@@ -28,6 +28,7 @@ pub enum MessageType {
     ProbeResponse = 0x06,
     SelectPath = 0x07,
     PathAccepted = 0x08,
+    VersionMismatch = 0x09,
     Data = 0x10,
 }
 
@@ -44,6 +45,7 @@ impl TryFrom<u8> for MessageType {
             0x06 => Ok(Self::ProbeResponse),
             0x07 => Ok(Self::SelectPath),
             0x08 => Ok(Self::PathAccepted),
+            0x09 => Ok(Self::VersionMismatch),
             0x10 => Ok(Self::Data),
             other => Err(ProtocolError::UnknownMessageType(other)),
         }
@@ -161,7 +163,8 @@ mod tests {
     #[test]
     fn handshake_models_are_json_compatible() {
         let request = HandshakeRequest {
-            token: "secret".into(),
+            username: "player".into(),
+            password: "secret".into(),
             requested_ip: Some(Ipv4Addr::new(192, 168, 2, 5)),
             client_name: "player".into(),
             transports: vec![TransportKind::Udp, TransportKind::Tcp],

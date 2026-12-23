@@ -33,6 +33,10 @@ pub struct ServerConfig {
     /// Certificate and private key PEM paths; require application TLS when configured.
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
+    /// Single address used when single_port is true.
+    pub listen_addr: String,
+    /// Bind UDP, TCP and TLS on one port (UDP and TCP ports are independent).
+    pub single_port: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,6 +120,8 @@ impl Default for ServerConfig {
             max_clients: 128,
             tls_cert_path: None,
             tls_key_path: None,
+            listen_addr: "0.0.0.0:42000".into(),
+            single_port: false,
         }
     }
 }
@@ -217,6 +223,9 @@ impl AppConfig {
             if !listener.is_empty() && listener.parse::<std::net::SocketAddr>().is_err() {
                 return Err(ConfigError::InvalidEndpoint(listener.clone()));
             }
+        }
+        if self.server.single_port && self.server.listen_addr.parse::<std::net::SocketAddr>().is_err() {
+            return Err(ConfigError::InvalidEndpoint(self.server.listen_addr.clone()));
         }
         if self.security.tls_termination == TlsTermination::Application
             && !self.server.tls_bind.is_empty()
