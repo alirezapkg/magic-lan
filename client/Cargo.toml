@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "rustlan-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[dependencies]
+rustlan-common = { path = "../crates/common" }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow"] }

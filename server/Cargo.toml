@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "rustlan-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[dependencies]
+rustlan-common = { path = "../crates/common" }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-pemfile = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

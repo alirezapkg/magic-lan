@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/common"]
+default-members = ["crates/common"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

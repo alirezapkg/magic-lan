@@ -1,0 +1,23 @@
+# RustLAN server configuration
+
+[network]
+subnet = "192.168.77.0/24"
+mtu = 1400
+
+[server]
+udp_bind = "0.0.0.0:42000"
+tcp_bind = "0.0.0.0:42001"
+tls_bind = ""
+max_clients = 128
+tls_cert_path = ""
+tls_key_path = ""
+
+[transport]
+mode = "auto"
+probe_interval_secs = 30
+
+[security]
+require_token = true
+# For production prefer injecting RUSTLAN_TOKEN through the environment.
+# token = "long-random-secret"
+tls_termination = "disabled"
