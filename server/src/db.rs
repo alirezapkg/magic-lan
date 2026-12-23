@@ -5,6 +5,7 @@ pub struct Database {
     conn: Mutex<Connection>,
 }
 
+#[allow(dead_code)]
 impl Database {
     pub fn open(path: &str) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| e.to_string())?;

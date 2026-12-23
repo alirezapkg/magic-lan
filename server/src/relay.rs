@@ -354,7 +354,7 @@ async fn write_stream_packet_generic<S: tokio::io::AsyncWrite + Unpin>(stream: &
     Ok(())
 }
 
-pub async fn run(config: rustlan_common::AppConfig) -> Result<(), String> {
+pub async fn run(config: rustlan_common::AppConfig, _db: std::sync::Arc<crate::db::Database>) -> Result<(), String> {
     let token = config.security.resolve_token().map_err(|error| error.to_string())?;
     let (subnet, prefix) = parse_subnet(&config.network.subnet)?;
     let sessions = Arc::new(Mutex::new(HashMap::new()));

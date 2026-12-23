@@ -37,6 +37,8 @@ pub struct ServerConfig {
     pub listen_addr: String,
     /// Bind UDP, TCP and TLS on one port (UDP and TCP ports are independent).
     pub single_port: bool,
+    /// SQLite database path for user management.
+    pub database_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -122,6 +124,7 @@ impl Default for ServerConfig {
             tls_key_path: None,
             listen_addr: "0.0.0.0:42000".into(),
             single_port: false,
+            database_path: Some("rustlan.db".into()),
         }
     }
 }
