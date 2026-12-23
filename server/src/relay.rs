@@ -97,7 +97,7 @@ fn assigned_ip(source: IpAddr, requested: Option<Ipv4Addr>, sessions: &Sessions,
     Err(RelayError::AddressPoolExhausted)
 }
 
-async fn run_udp(bind: String, token: Option<String>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
+async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
     let socket = Arc::new(UdpSocket::bind(&bind).await?);
     eprintln!("UDP relay listening on {bind}");
     let mut buffer = vec![0u8; UDP_BUFFER];
@@ -109,7 +109,9 @@ async fn run_udp(bind: String, token: Option<String>, subnet: Ipv4Addr, prefix: 
         match packet.message_type {
             MessageType::HandshakeRequest => {
                 let Ok(handshake) = serde_json::from_slice::<Handshake>(&packet.body) else { continue };
-                if !matches_token(&token, &format!("{}:{}", handshake.username, handshake.password)) { continue; }
+                let auth = db.authenticate(&handshake.username, &handshake.password).unwrap_or(None);
+                let (_user_id, allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => { continue; } };
+                let _ = allowed;
                 let Ok(ip) = assigned_ip(peer.ip(), handshake.requested_ip, &sessions, max_clients) else { continue };
                 let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Udp };
                 let Ok(body) = serde_json::to_vec(&reply) else { continue };
@@ -147,7 +149,7 @@ async fn run_udp(bind: String, token: Option<String>, subnet: Ipv4Addr, prefix: 
     }
 }
 
-async fn run_tcp(bind: String, token: Option<String>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
+async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
     let listener = TcpListener::bind(&bind).await?;
     eprintln!("TCP relay listening on {bind}");
     let mut tasks = JoinSet::new();
@@ -155,21 +157,23 @@ async fn run_tcp(bind: String, token: Option<String>, subnet: Ipv4Addr, prefix: 
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
-                let token = token.clone();
+                let db = db.clone();
                 let sessions = sessions.clone();
-                tasks.spawn(async move { let _ = handle_tcp(stream, peer, token, subnet, prefix, mtu, max_clients, sessions).await; });
+                tasks.spawn(async move { let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await; });
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
 }
 
-async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, token: Option<String>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
+async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
     stream.set_nodelay(true)?;
     let first = read_stream_packet(&mut stream).await?;
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
-    if !matches_token(&token, &format!("{}:{}", hello.username, hello.password)) { return Err(RelayError::Authentication); }
+    let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
+    let (user_id, _allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => return Err(RelayError::Authentication) };
+    let _ = user_id;
     let ip = assigned_ip(peer.ip(), hello.requested_ip, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tcp };
     write_stream_packet(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
@@ -240,17 +244,6 @@ async fn write_raw_frame<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, raw_p
     Ok(())
 }
 
-fn matches_token(configured: &Option<String>, provided: &str) -> bool {
-    match configured { Some(expected) => constant_time_eq(expected.as_bytes(), provided.as_bytes()), None => true }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let max = a.len().max(b.len());
-    for i in 0..max { diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)); }
-    diff == 0
-}
-
 fn is_broadcast(dst: Ipv4Addr, subnet: Ipv4Addr, prefix: u8) -> bool {
     if dst == Ipv4Addr::BROADCAST { return true; }
     if prefix > 30 { return false; }
@@ -264,7 +257,7 @@ fn parse_subnet(value: &str) -> Result<(Ipv4Addr, u8), String> {
 }
 
 
-async fn run_tls(bind: String, cert_path: std::path::PathBuf, key_path: std::path::PathBuf, token: Option<String>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
+async fn run_tls(bind: String, cert_path: std::path::PathBuf, key_path: std::path::PathBuf, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
     let cert_data = std::fs::read(&cert_path).map_err(|e| RelayError::Io(e))?;
     let key_data = std::fs::read(&key_path).map_err(|e| RelayError::Io(e))?;
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_data.as_slice()).collect::<Result<_, _>>().map_err(|e| RelayError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
@@ -279,11 +272,11 @@ async fn run_tls(bind: String, cert_path: std::path::PathBuf, key_path: std::pat
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
                 let acceptor = acceptor.clone();
-                let token = token.clone();
+                let db = db.clone();
                 let sessions = sessions.clone();
                 tasks.spawn(async move {
                     let tls_stream = match acceptor.accept(stream).await { Ok(s) => s, Err(_) => return };
-                    let _ = handle_tls(tls_stream, peer, token, subnet, prefix, mtu, max_clients, sessions).await;
+                    let _ = handle_tls(tls_stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
                 });
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
@@ -291,7 +284,7 @@ async fn run_tls(bind: String, cert_path: std::path::PathBuf, key_path: std::pat
     }
 }
 
-async fn handle_tls<S>(mut stream: S, peer: SocketAddr, token: Option<String>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError>
+async fn handle_tls<S>(mut stream: S, peer: SocketAddr, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -300,7 +293,9 @@ where
     let first = read_stream_packet_generic(&mut stream).await?;
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
-    if !matches_token(&token, &format!("{}:{}", hello.username, hello.password)) { return Err(RelayError::Authentication); }
+    let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
+    let (user_id, _allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => return Err(RelayError::Authentication) };
+    let _ = user_id;
     let ip = assigned_ip(peer.ip(), hello.requested_ip, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tls };
     write_stream_packet_generic(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
@@ -354,35 +349,34 @@ async fn write_stream_packet_generic<S: tokio::io::AsyncWrite + Unpin>(stream: &
     Ok(())
 }
 
-pub async fn run(config: rustlan_common::AppConfig, _db: std::sync::Arc<crate::db::Database>) -> Result<(), String> {
-    let token = config.security.resolve_token().map_err(|error| error.to_string())?;
+pub async fn run(config: rustlan_common::AppConfig, db: std::sync::Arc<crate::db::Database>) -> Result<(), String> {
     let (subnet, prefix) = parse_subnet(&config.network.subnet)?;
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let mut tasks = JoinSet::new();
     if !config.server.udp_bind.is_empty() {
         let bind = config.server.udp_bind.clone();
         let sessions = sessions.clone();
-        let token = token.clone();
+        let db = db.clone();
         let mtu = config.network.mtu;
         let max = config.server.max_clients;
-        tasks.spawn(async move { run_udp(bind, token, subnet, prefix, mtu, max, sessions).await });
+        tasks.spawn(async move { run_udp(bind, db, subnet, prefix, mtu, max, sessions).await });
     }
     if !config.server.tcp_bind.is_empty() {
         let bind = config.server.tcp_bind.clone();
         let sessions = sessions.clone();
-        let token = token.clone();
+        let db = db.clone();
         let mtu = config.network.mtu;
         let max = config.server.max_clients;
-        tasks.spawn(async move { run_tcp(bind, token, subnet, prefix, mtu, max, sessions).await });
+        tasks.spawn(async move { run_tcp(bind, db, subnet, prefix, mtu, max, sessions).await });
     }
     if config.security.tls_termination == rustlan_common::TlsTermination::Application && !config.server.tls_bind.is_empty() {
         if let (Some(cert), Some(key)) = (config.server.tls_cert_path.clone(), config.server.tls_key_path.clone()) {
             let bind = config.server.tls_bind.clone();
             let sessions = sessions.clone();
-            let token = token.clone();
+            let db = db.clone();
             let mtu = config.network.mtu;
             let max = config.server.max_clients;
-            tasks.spawn(async move { run_tls(bind, cert, key, token, subnet, prefix, mtu, max, sessions).await });
+            tasks.spawn(async move { run_tls(bind, cert, key, db, subnet, prefix, mtu, max, sessions).await });
         }
     }
     if tasks.is_empty() { return Err("no UDP or TCP listeners are enabled".into()); }

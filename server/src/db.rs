@@ -72,6 +72,18 @@ impl Database {
         }
     }
 
+    pub fn list_users(&self) -> Result<Vec<(i64, String, Option<String>, bool)>, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let mut stmt = conn.prepare("SELECT id, username, assigned_ip, allowed FROM users")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)? != 0))
+        }).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows { out.push(row.map_err(|e| e.to_string())?); }
+        Ok(out)
+    }
+
     pub fn record_session(&self, user_id: i64, ip: &str, transport: &str) -> Result<i64, String> {
         let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
         conn.execute(

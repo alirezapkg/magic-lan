@@ -27,6 +27,14 @@ async fn index() -> Html<&'static str> {
     Html("<html><body><h1>RustLAN Admin Panel</h1><p>Coming soon.</p></body></html>")
 }
 
-async fn list_users(State(_state): State<WebState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({"users": []}))
+async fn list_users(State(state): State<WebState>) -> Json<serde_json::Value> {
+    match state.db.list_users() {
+        Ok(users) => {
+            let arr: Vec<serde_json::Value> = users.into_iter().map(|(id, username, ip, allowed)| {
+                serde_json::json!({"id": id, "username": username, "assigned_ip": ip, "allowed": allowed})
+            }).collect();
+            Json(serde_json::json!({"users": arr}))
+        }
+        Err(_) => Json(serde_json::json!({"users": []})),
+    }
 }
