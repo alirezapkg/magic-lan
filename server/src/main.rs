@@ -33,16 +33,7 @@ async fn main() {
 
     println!("RustLAN server config: {}", path.display());
 
-    // Start web panel
-    let web_db = db.clone();
-    let web_handle = tokio::spawn(async move {
-        let app = web::router(web_db);
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await.unwrap();
-        axum::serve(listener, app).await.unwrap();
-    });
-
     let relay_result = relay::run(config, db).await;
-    web_handle.abort();
     if let Err(error) = relay_result {
         eprintln!("RustLAN relay failed: {error}");
         std::process::exit(1);

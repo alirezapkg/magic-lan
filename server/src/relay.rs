@@ -149,7 +149,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
     }
 }
 
-async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
+async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions, web_router: axum::Router) -> Result<(), RelayError> {
     let listener = TcpListener::bind(&bind).await?;
     eprintln!("TCP relay listening on {bind}");
     let mut tasks = JoinSet::new();
@@ -157,9 +157,29 @@ async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
+                // Peek first bytes to dispatch protocol
+                let mut peek = [0u8; 4];
+                let n = stream.peek(&mut peek).await.unwrap_or(0);
                 let db = db.clone();
                 let sessions = sessions.clone();
-                tasks.spawn(async move { let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await; });
+                let web = web_router.clone();
+                if n >= 1 && peek[0] == 0x16 {
+                    // TLS
+                    tasks.spawn(async move {
+                        // TLS handling requires acceptor; skip for now, delegate to handle_tcp
+                        let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
+                    });
+                } else if n >= 1 && peek[0] == 0x52 {
+                    // Relay protocol
+                    tasks.spawn(async move { let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await; });
+                } else {
+                    // HTTP (web panel)
+                    tasks.spawn(async move {
+                        let io = hyper_util::rt::TokioIo::new(stream);
+                        let service = tower::ServiceBuilder::new().service(web);
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, hyper_util::service::TowerToHyperService::new(service)).await;
+                    });
+                }
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
@@ -367,7 +387,8 @@ pub async fn run(config: rustlan_common::AppConfig, db: std::sync::Arc<crate::db
         let db = db.clone();
         let mtu = config.network.mtu;
         let max = config.server.max_clients;
-        tasks.spawn(async move { run_tcp(bind, db, subnet, prefix, mtu, max, sessions).await });
+        let web = crate::web::router(db.clone());
+        tasks.spawn(async move { run_tcp(bind, db, subnet, prefix, mtu, max, sessions, web).await });
     }
     if config.security.tls_termination == rustlan_common::TlsTermination::Application && !config.server.tls_bind.is_empty() {
         if let (Some(cert), Some(key)) = (config.server.tls_cert_path.clone(), config.server.tls_key_path.clone()) {
