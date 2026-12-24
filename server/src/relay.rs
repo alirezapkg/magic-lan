@@ -149,6 +149,41 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
     }
 }
 
+fn extract_form_field(request: &str, field: &str) -> Option<String> {
+    // Find the body (after blank line)
+    let body = request.split("\r\n\r\n").nth(1)?;
+    for pair in body.split('&') {
+        let mut kv = pair.splitn(2, '=');
+        if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
+            if k == field {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn url_decode(s: &str) -> String {
+    let mut result = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hex: String = chars.by_ref().take(2).collect();
+            if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                result.push(byte as char);
+            } else {
+                result.push(c);
+                result.push_str(&hex);
+            }
+        } else if c == '+' {
+            result.push(' ');
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
 async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
     let listener = TcpListener::bind(&bind).await?;
     eprintln!("TCP relay listening on {bind}");
@@ -173,14 +208,44 @@ async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                         let n = match stream.read(&mut buf).await { Ok(n) => n, Err(_) => 0 };
                         let request = String::from_utf8_lossy(&buf[..n]);
                         let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
-                        let body = match path {
-                            "/" | "/dashboard" => "<!DOCTYPE html><html><head><title>RustLAN</title><style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}h1{color:#6ea0ff}a{color:#6ea0ff}</style></head><body><h1>RustLAN Admin</h1><p><a href=/setup>Setup</a> | <a href=/login>Login</a></p></body></html>",
-                            "/setup" => "<!DOCTYPE html><html><head><title>Setup</title><style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}h1{color:#6ea0ff}input{padding:8px;margin:4px;background:#131a2a;color:#e9f0fc;border:1px solid #29364e;border-radius:4px}button{background:#3770e1;color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer}</style></head><body><h1>First-time Setup</h1><form method=POST action=/setup><input name=username placeholder=Username required><br><input name=password type=password placeholder=Password required><br><button type=submit>Create Admin</button></form></body></html>",
-                            "/login" => "<!DOCTYPE html><html><head><title>Login</title><style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}h1{color:#6ea0ff}input{padding:8px;margin:4px;background:#131a2a;color:#e9f0fc;border:1px solid #29364e;border-radius:4px}button{background:#3770e1;color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer}</style></head><body><h1>Admin Login</h1><form method=POST action=/login><input name=username placeholder=Username required><br><input name=password type=password placeholder=Password required><br><button type=submit>Login</button></form></body></html>",
+                        let method = request.lines().next().unwrap_or("").split_whitespace().next().unwrap_or("GET");
+                        // For now, serve static pages; POST handling requires axum
+                        let body = match (method, path) {
+                            ("GET", "/" | "/dashboard") => "<!DOCTYPE html><html><head><title>RustLAN</title><style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}h1{color:#6ea0ff}a{color:#6ea0ff}</style></head><body><h1>RustLAN Admin</h1><p><a href=/setup>Setup</a> | <a href=/login>Login</a></p></body></html>",
+                            ("GET", "/setup") => "<!DOCTYPE html><html><head><title>Setup</title><style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}h1{color:#6ea0ff}input{padding:8px;margin:4px;background:#131a2a;color:#e9f0fc;border:1px solid #29364e;border-radius:4px}button{background:#3770e1;color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer}</style></head><body><h1>First-time Setup</h1><form method=POST action=/setup><input name=username placeholder=Username required><br><input name=password type=password placeholder=Password required><br><button type=submit>Create Admin</button></form></body></html>",
+                            ("GET", "/login") => "<!DOCTYPE html><html><head><title>Login</title><style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}h1{color:#6ea0ff}input{padding:8px;margin:4px;background:#131a2a;color:#e9f0fc;border:1px solid #29364e;border-radius:4px}button{background:#3770e1;color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer}</style></head><body><h1>Admin Login</h1><form method=POST action=/login><input name=username placeholder=Username required><br><input name=password type=password placeholder=Password required><br><button type=submit>Login</button></form></body></html>",
+                            ("POST", "/setup") => {
+                                // Extract form data (simple parse)
+                                let username = extract_form_field(&request, "username").unwrap_or_default();
+                                let password = extract_form_field(&request, "password").unwrap_or_default();
+                                use argon2::{Argon2, PasswordHasher};
+                                use argon2::password_hash::SaltString;
+                                let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+                                let hash = Argon2::default().hash_password(password.as_bytes(), &salt).unwrap().to_string();
+                                if db.create_admin(&username, &hash).is_ok() {
+                                    "<html><body><h1>Admin created!</h1><p><a href=/login>Login</a></p></body></html>"
+                                } else {
+                                    "<html><body><h1>Error</h1><p>Failed to create admin (maybe already exists)</p></body></html>"
+                                }
+                            }
+                            ("POST", "/login") => {
+                                let username = extract_form_field(&request, "username").unwrap_or_default();
+                                let password = extract_form_field(&request, "password").unwrap_or_default();
+                                match db.authenticate_admin(&username, &password) {
+                                    Ok(Some(_id)) => {
+                                        if let Ok(token) = db.create_admin_session(_id) {
+                                            // Can't set cookie in this simple handler, but show success
+                                            &format!("<html><body><h1>Login successful!</h1><p>Session: {}</p><p><a href=/dashboard>Dashboard</a></p></body></html>", token)
+                                        } else {
+                                            "<html><body><h1>Login failed</h1></body></html>"
+                                        }
+                                    }
+                                    _ => "<html><body><h1>Login failed</h1><p>Invalid credentials</p></body></html>",
+                                }
+                            }
                             _ => "<html><body><h1>404</h1></body></html>",
                         };
-                        let status = if path == "/" || path == "/setup" || path == "/login" || path == "/dashboard" { "200 OK" } else { "404 Not Found" };
-                        let response = format!("HTTP/1.1 {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, body.len(), body);
+                        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = stream.write_all(response.as_bytes()).await;
                         let _ = stream.shutdown().await;
                     }
