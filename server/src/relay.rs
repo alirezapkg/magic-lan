@@ -171,7 +171,17 @@ async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut buf = vec![0u8; 4096];
                         let _ = match stream.read(&mut buf).await { Ok(n) => n, Err(_) => 0 };
-                        let body = "<html><body><h1>RustLAN Admin</h1><p>OK</p></body></html>";
+                        let body = r#"<!DOCTYPE html><html><head><title>RustLAN Admin</title>
+<style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}
+h1{color:#6ea0ff}table{border-collapse:collapse;width:100%}
+td,th{border:1px solid #29364e;padding:8px;text-align:left}
+button{background:#3770e1;color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer}
+input{padding:8px;margin:4px;background:#131a2a;color:#e9f0fc;border:1px solid #29364e;border-radius:4px}
+a{color:#6ea0ff}</style></head><body>
+<h1>RustLAN Admin Panel</h1>
+<p><a href="/setup">Setup</a> | <a href="/login">Login</a> | <a href="/dashboard">Dashboard</a></p>
+<p>Web panel is being migrated to unified port. Full UI coming soon.</p>
+</body></html>"#;
                         let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = stream.write_all(response.as_bytes()).await;
                         let _ = stream.shutdown().await;
