@@ -161,6 +161,14 @@ mod tests {
     }
 
     #[test]
+    fn version_mismatch_is_rejected() {
+        let mut raw = vec![MAGIC, VERSION, 0x03, 0];
+        assert!(Packet::decode(Bytes::from(raw.clone())).is_ok());
+        raw[1] = 0x02;
+        assert_eq!(Packet::decode(Bytes::from(raw)), Err(ProtocolError::UnsupportedVersion(0x02)));
+    }
+
+    #[test]
     fn handshake_models_are_json_compatible() {
         let request = HandshakeRequest {
             username: "player".into(),
