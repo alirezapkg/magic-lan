@@ -36,6 +36,19 @@ impl Database {
                 loss_ratio REAL NOT NULL,
                 recorded_at TEXT NOT NULL DEFAULT (datetime('now')),
                 FOREIGN KEY(session_id) REFERENCES sessions(id)
+            );
+            CREATE TABLE IF NOT EXISTS admins (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS admin_sessions (
+                token TEXT PRIMARY KEY,
+                admin_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY(admin_id) REFERENCES admins(id)
             );"
         ).map_err(|e| e.to_string())?;
         Ok(Self { conn: Mutex::new(conn) })
@@ -82,6 +95,59 @@ impl Database {
         let mut out = Vec::new();
         for row in rows { out.push(row.map_err(|e| e.to_string())?); }
         Ok(out)
+    }
+
+    pub fn admin_count(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM admins", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        Ok(count)
+    }
+
+    pub fn create_admin(&self, username: &str, password_hash: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        conn.execute("INSERT INTO admins (username, password_hash) VALUES (?1, ?2)", params![username, password_hash])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn authenticate_admin(&self, username: &str, password: &str) -> Result<Option<i64>, String> {
+        use argon2::{Argon2, PasswordHash, PasswordVerifier};
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let row = conn.query_row("SELECT id, password_hash FROM admins WHERE username = ?1", params![username], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        });
+        match row {
+            Ok((id, hash)) => {
+                let parsed = PasswordHash::new(&hash).map_err(|e| e.to_string())?;
+                if Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok() {
+                    Ok(Some(id))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn create_admin_session(&self, admin_id: i64) -> Result<String, String> {
+        let token: String = (0..32).map(|_| format!("{:x}", rand::random::<u8>())).collect();
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO admin_sessions (token, admin_id, expires_at) VALUES (?1, ?2, datetime('now', '+7 days'))",
+            params![token, admin_id],
+        ).map_err(|e| e.to_string())?;
+        Ok(token)
+    }
+
+    pub fn validate_admin_session(&self, token: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM admin_sessions WHERE token = ?1 AND expires_at > datetime('now')",
+            params![token],
+            |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        Ok(count > 0)
     }
 
     pub fn record_session(&self, user_id: i64, ip: &str, transport: &str) -> Result<i64, String> {
