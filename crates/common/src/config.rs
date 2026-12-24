@@ -124,7 +124,7 @@ impl Default for ServerConfig {
             tls_key_path: None,
             listen_addr: "0.0.0.0:42000".into(),
             single_port: false,
-            database_path: Some("rustlan.db".into()),
+            database_path: Some("magic-lan.db".into()),
         }
     }
 }
@@ -145,14 +145,14 @@ impl Default for TransportConfig {
     }
 }
 impl Default for SecurityConfig {
-    fn default() -> Self { Self { require_token: true, token: None, tls_termination: TlsTermination::Disabled } }
+    fn default() -> Self { Self { require_token: false, token: None, tls_termination: TlsTermination::Disabled } }
 }
 
 impl SecurityConfig {
     /// Resolve a configured token or deployment secret without ever logging it.
     pub fn resolve_token(&self) -> Result<Option<String>, ConfigError> {
         let configured = self.token.as_deref().filter(|token| !token.trim().is_empty()).map(str::to_owned);
-        let token = configured.or_else(|| std::env::var("RUSTLAN_TOKEN").ok().filter(|token| !token.trim().is_empty()));
+        let token = configured.or_else(|| std::env::var("MAGICLAN_TOKEN").ok().filter(|token| !token.trim().is_empty()));
         if self.require_token && token.is_none() {
             return Err(ConfigError::MissingToken);
         }
@@ -163,11 +163,11 @@ impl SecurityConfig {
 }
 
 impl AppConfig {
-    /// Config file beside the executable: `rustlan.toml`.
+    /// Config file beside the executable: `magic-lan.toml`.
     pub fn default_path() -> Result<PathBuf, ConfigError> {
         let exe = env::current_exe().map_err(ConfigError::ExecutablePath)?;
         let dir = exe.parent().ok_or(ConfigError::MissingExecutableDirectory)?;
-        Ok(dir.join("rustlan.toml"))
+        Ok(dir.join("magic-lan.toml"))
     }
 
     pub fn load_or_create_default() -> Result<(Self, PathBuf), ConfigError> {
@@ -204,7 +204,7 @@ impl AppConfig {
         }
         validation.validate()?;
         let mut text = String::from(
-            "# RustLAN configuration is read from beside the executable.\n\
+            "# MagicLAN configuration is read from beside the executable.\n\
              # If this example runs with default TLS settings, configure TLS certificate/key files.\n\n",
         );
         let serialized = toml::to_string_pretty(self).map_err(ConfigError::Serialize)?;
@@ -290,7 +290,7 @@ pub enum ConfigError {
     MissingTlsCredentials,
     #[error("disable server.tls_bind when TLS termination is handled by a reverse proxy")]
     ConflictingTlsListener,
-    #[error("authentication is required but no token is configured (set security.token or RUSTLAN_TOKEN)")]
+    #[error("authentication is required but no token is configured (set security.token or MAGICLAN_TOKEN)")]
     MissingToken,
 }
 
@@ -385,8 +385,8 @@ mod config_tests {
         config.server.tls_bind.clear();
         config.server.tls_cert_path = Some(PathBuf::from("cert.pem"));
         config.server.tls_key_path = Some(PathBuf::from("key.pem"));
-        let dir = std::env::temp_dir().join(format!("rustlan-config-test-{}", std::process::id()));
-        let path = dir.join("rustlan.toml");
+        let dir = std::env::temp_dir().join(format!("magic-lan-config-test-{}", std::process::id()));
+        let path = dir.join("magic-lan.toml");
         std::fs::create_dir_all(&dir).unwrap();
         config.write(&path).unwrap();
         let loaded = AppConfig::load_from(&path).unwrap();

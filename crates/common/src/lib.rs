@@ -1,4 +1,4 @@
-//! Shared, transport-agnostic wire protocol primitives for RustLAN.
+//! Shared, transport-agnostic wire protocol primitives for MagicLAN.
 
 pub mod config;
 pub mod models;

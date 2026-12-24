@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use rustlan_common::{MessageType, Packet, TransportKind, MAX_FRAME_LEN};
+use magic_lan_common::{MessageType, Packet, TransportKind, MAX_FRAME_LEN};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -43,6 +43,7 @@ struct HandshakeReply {
 struct ClientSession {
     ip: Ipv4Addr,
     id: u64,
+    user_id: i64,
     _transport: TransportKind,
     stream_tx: Option<mpsc::Sender<Bytes>>,
     udp_addr: Option<SocketAddr>,
@@ -56,7 +57,7 @@ enum RelayError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("protocol error: {0}")]
-    Protocol(#[from] rustlan_common::ProtocolError),
+    Protocol(#[from] magic_lan_common::ProtocolError),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid handshake or unknown message")]
@@ -110,7 +111,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
             MessageType::HandshakeRequest => {
                 let Ok(handshake) = serde_json::from_slice::<Handshake>(&packet.body) else { continue };
                 let auth = db.authenticate(&handshake.username, &handshake.password).unwrap_or(None);
-                let (_user_id, allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => { continue; } };
+                let (user_id, allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => { continue; } };
                 let _ = allowed;
                 let Ok(ip) = assigned_ip(peer.ip(), handshake.requested_ip, &sessions, max_clients) else { continue };
                 let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Udp };
@@ -118,7 +119,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let Ok(encoded) = Packet::new(MessageType::HandshakeResponse, body).encode() else { continue };
                 if socket.send_to(&encoded, peer).await.is_err() { continue; }
                 if let Ok(mut table) = sessions.lock() {
-                    table.insert(session_key(peer.ip()), ClientSession { ip, id: next_session_id(), _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
+                    table.insert(session_key(peer.ip()), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
                 }
             }
             MessageType::Ping => {
@@ -190,7 +191,7 @@ async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (mut stream, peer) = accepted?;
+                let (stream, peer) = accepted?;
                 let db = db.clone();
                 let sessions = sessions.clone();
                 tokio::spawn(async move {
@@ -200,55 +201,11 @@ async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                         Ok(Ok(n)) => n,
                         _ => 0,
                     };
-                    if n >= 1 && peek[0] == 0x52 {
-                        let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
-                    } else {
-                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                        let mut buf = vec![0u8; 4096];
-                        let n = match stream.read(&mut buf).await { Ok(n) => n, Err(_) => 0 };
-                        let request = String::from_utf8_lossy(&buf[..n]);
-                        let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
-                        let method = request.lines().next().unwrap_or("").split_whitespace().next().unwrap_or("GET");
-                        // For now, serve static pages; POST handling requires axum
-                        let body = match (method, path) {
-                            ("GET", "/" | "/dashboard") => "<!DOCTYPE html><html><head><title>RustLAN</title><style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}h1{color:#6ea0ff}a{color:#6ea0ff}</style></head><body><h1>RustLAN Admin</h1><p><a href=/setup>Setup</a> | <a href=/login>Login</a></p></body></html>",
-                            ("GET", "/setup") => "<!DOCTYPE html><html><head><title>Setup</title><style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}h1{color:#6ea0ff}input{padding:8px;margin:4px;background:#131a2a;color:#e9f0fc;border:1px solid #29364e;border-radius:4px}button{background:#3770e1;color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer}</style></head><body><h1>First-time Setup</h1><form method=POST action=/setup><input name=username placeholder=Username required><br><input name=password type=password placeholder=Password required><br><button type=submit>Create Admin</button></form></body></html>",
-                            ("GET", "/login") => "<!DOCTYPE html><html><head><title>Login</title><style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}h1{color:#6ea0ff}input{padding:8px;margin:4px;background:#131a2a;color:#e9f0fc;border:1px solid #29364e;border-radius:4px}button{background:#3770e1;color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer}</style></head><body><h1>Admin Login</h1><form method=POST action=/login><input name=username placeholder=Username required><br><input name=password type=password placeholder=Password required><br><button type=submit>Login</button></form></body></html>",
-                            ("POST", "/setup") => {
-                                // Extract form data (simple parse)
-                                let username = extract_form_field(&request, "username").unwrap_or_default();
-                                let password = extract_form_field(&request, "password").unwrap_or_default();
-                                use argon2::{Argon2, PasswordHasher};
-                                use argon2::password_hash::SaltString;
-                                let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-                                let hash = Argon2::default().hash_password(password.as_bytes(), &salt).unwrap().to_string();
-                                if db.create_admin(&username, &hash).is_ok() {
-                                    "<html><body><h1>Admin created!</h1><p><a href=/login>Login</a></p></body></html>"
-                                } else {
-                                    "<html><body><h1>Error</h1><p>Failed to create admin (maybe already exists)</p></body></html>"
-                                }
-                            }
-                            ("POST", "/login") => {
-                                let username = extract_form_field(&request, "username").unwrap_or_default();
-                                let password = extract_form_field(&request, "password").unwrap_or_default();
-                                match db.authenticate_admin(&username, &password) {
-                                    Ok(Some(_id)) => {
-                                        if let Ok(token) = db.create_admin_session(_id) {
-                                            // Can't set cookie in this simple handler, but show success
-                                            &format!("<html><body><h1>Login successful!</h1><p>Session: {}</p><p><a href=/dashboard>Dashboard</a></p></body></html>", token)
-                                        } else {
-                                            "<html><body><h1>Login failed</h1></body></html>"
-                                        }
-                                    }
-                                    _ => "<html><body><h1>Login failed</h1><p>Invalid credentials</p></body></html>",
-                                }
-                            }
-                            _ => "<html><body><h1>404</h1></body></html>",
-                        };
-                        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                        let _ = stream.write_all(response.as_bytes()).await;
-                        let _ = stream.shutdown().await;
-                    }
+                     if n >= 1 && peek[0] == 0x52 {
+                         let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
+                     } else {
+                         let _ = handle_http(stream, peer, db, sessions).await;
+                     }
                 });
             }
         }
@@ -262,15 +219,15 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<
     let hello: Handshake = serde_json::from_slice(&first.body)?;
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
     let (user_id, _allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => return Err(RelayError::Authentication) };
-    let _ = user_id;
     let ip = assigned_ip(peer.ip(), hello.requested_ip, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tcp };
     write_stream_packet(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
 
     let (tx, mut rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
     let key = session_key(peer.ip());
+    let db_session_id = db.record_session(user_id, &ip.to_string(), "tcp").ok();
     if let Ok(mut table) = sessions.lock() {
-        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), _transport: TransportKind::Tcp, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
+        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Tcp, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
     }
     let (mut reader, mut writer) = stream.into_split();
     let mut tasks = JoinSet::new();
@@ -304,6 +261,7 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<
         }
     }
     if let Ok(mut table) = sessions.lock() { table.remove(&key); }
+    if let Some(sid) = db_session_id { let _ = db.close_session(sid); }
     tasks.abort_all();
     Ok(())
 }
@@ -376,29 +334,34 @@ async fn handle_tls<S>(mut stream: S, peer: SocketAddr, db: std::sync::Arc<crate
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    // Reuse TCP framing over the TLS stream by adapting via manual read/write.
-    // For simplicity, delegate to a generic handler using the same packet framing.
     let first = read_stream_packet_generic(&mut stream).await?;
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
     let (user_id, _allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => return Err(RelayError::Authentication) };
-    let _ = user_id;
     let ip = assigned_ip(peer.ip(), hello.requested_ip, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tls };
     write_stream_packet_generic(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
 
-    let (tx, _rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
+    let (tx, mut rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
     let key = session_key(peer.ip());
+    let db_session_id = db.record_session(user_id, &ip.to_string(), "tls").ok();
     if let Ok(mut table) = sessions.lock() {
-        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), _transport: TransportKind::Tls, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
+        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Tls, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
     }
-    // Split not available generically; do sequential loop.
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        while let Some(data) = rx.recv().await {
+            if write_raw_frame(&mut writer, &data).await.is_err() { break; }
+        }
+    });
     loop {
-        let packet = match read_stream_packet_generic(&mut stream).await { Ok(p) => p, Err(_) => break };
+        let packet = match read_stream_packet_generic(&mut reader).await { Ok(p) => p, Err(_) => break };
         match packet.message_type {
             MessageType::Ping => {
                 if let Ok(mut table) = sessions.lock() { if let Some(c) = table.get_mut(&key) { c.last_seen = Instant::now(); } }
+                if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = tx.send(encoded).await; }
             }
             MessageType::Data => {
                 if packet.body.len() < 20 || packet.body.len() > usize::from(mtu) { continue; }
@@ -418,6 +381,8 @@ where
         }
     }
     if let Ok(mut table) = sessions.lock() { table.remove(&key); }
+    if let Some(sid) = db_session_id { let _ = db.close_session(sid); }
+    tasks.abort_all();
     Ok(())
 }
 
@@ -437,7 +402,7 @@ async fn write_stream_packet_generic<S: tokio::io::AsyncWrite + Unpin>(stream: &
     Ok(())
 }
 
-pub async fn run(config: rustlan_common::AppConfig, db: std::sync::Arc<crate::db::Database>) -> Result<(), String> {
+pub async fn run(config: magic_lan_common::AppConfig, db: std::sync::Arc<crate::db::Database>) -> Result<(), String> {
     let (subnet, prefix) = parse_subnet(&config.network.subnet)?;
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let mut tasks = JoinSet::new();
@@ -457,7 +422,7 @@ pub async fn run(config: rustlan_common::AppConfig, db: std::sync::Arc<crate::db
         let max = config.server.max_clients;
         tasks.spawn(async move { run_tcp(bind, db, subnet, prefix, mtu, max, sessions).await });
     }
-    if config.security.tls_termination == rustlan_common::TlsTermination::Application && !config.server.tls_bind.is_empty() {
+    if config.security.tls_termination == magic_lan_common::TlsTermination::Application && !config.server.tls_bind.is_empty() {
         if let (Some(cert), Some(key)) = (config.server.tls_cert_path.clone(), config.server.tls_key_path.clone()) {
             let bind = config.server.tls_bind.clone();
             let sessions = sessions.clone();
@@ -476,4 +441,430 @@ pub async fn run(config: rustlan_common::AppConfig, db: std::sync::Arc<crate::db
         }
     }
     Ok(())
+}
+
+async fn handle_http(mut stream: tokio::net::TcpStream, _peer: SocketAddr, db: std::sync::Arc<crate::db::Database>, sessions: Sessions) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 8192];
+    let n = match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf)).await {
+        Ok(Ok(n)) => n,
+        _ => 0,
+    };
+    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+    let request_line = request.lines().next().unwrap_or("").to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let raw_path = parts.next().unwrap_or("/").to_string();
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_path, String::new()),
+    };
+    let cookie_token = get_cookie(&request, "session");
+    let authed = cookie_token.as_ref().map(|t| db.validate_admin_session(t).unwrap_or(false)).unwrap_or(false);
+
+    let (status, content_type, body, set_cookie) = route_http(&method, &path, &query, &request, authed, &db, &sessions).await;
+
+    let mut response = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n", status, content_type, body.len());
+    if let Some(c) = set_cookie {
+        response.push_str(&format!("Set-Cookie: {}\r\n", c));
+    }
+    response.push_str("\r\n");
+    response.push_str(&body);
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+fn get_cookie(request: &str, name: &str) -> Option<String> {
+    for line in request.lines() {
+        if line.to_lowercase().starts_with("cookie:") {
+            let value = line.splitn(2, ':').nth(1)?.trim();
+            for part in value.split(';') {
+                let part = part.trim();
+                if let Some(rest) = part.strip_prefix(&format!("{}=", name)) {
+                    return Some(rest.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn route_http(method: &str, path: &str, query: &str, request: &str, authed: bool, db: &std::sync::Arc<crate::db::Database>, sessions: &Sessions) -> (String, &'static str, String, Option<String>) {
+    let admin_count = db.admin_count().unwrap_or(0);
+
+    if method == "GET" && path == "/" {
+        if admin_count == 0 { return redirect("/setup"); }
+        if authed { return redirect("/dashboard"); }
+        return redirect("/login");
+    }
+    if method == "GET" && path == "/setup" {
+        if admin_count > 0 { return redirect("/login"); }
+        return (ok(), "text/html; charset=utf-8", setup_page_html(), None);
+    }
+    if method == "POST" && path == "/setup" {
+        if admin_count > 0 { return redirect("/login"); }
+        let username = extract_form_field(request, "username").unwrap_or_default();
+        let password = extract_form_field(request, "password").unwrap_or_default();
+        if username.trim().is_empty() || password.is_empty() {
+            return (bad(), "text/html; charset=utf-8", simple_page("Setup", "Username and password are required."), None);
+        }
+        use argon2::{Argon2, PasswordHasher};
+        use argon2::password_hash::SaltString;
+        let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+        let hash = Argon2::default().hash_password(password.as_bytes(), &salt).unwrap().to_string();
+        if db.create_admin(&username, &hash).is_err() {
+            return (bad(), "text/html; charset=utf-8", simple_page("Setup", "Failed to create admin (maybe already exists)."), None);
+        }
+        let token = db.authenticate_admin(&username, &password).ok().flatten().and_then(|id| db.create_admin_session(id).ok());
+        let cookie = token.map(|t| format!("session={}; Path=/; HttpOnly; Max-Age=604800", t));
+        return (redirect_status(), "text/html; charset=utf-8", redirect_body("/dashboard"), cookie);
+    }
+    if method == "GET" && path == "/login" {
+        if admin_count == 0 { return redirect("/setup"); }
+        if authed { return redirect("/dashboard"); }
+        return (ok(), "text/html; charset=utf-8", login_page_html(), None);
+    }
+    if method == "POST" && path == "/login" {
+        let username = extract_form_field(request, "username").unwrap_or_default();
+        let password = extract_form_field(request, "password").unwrap_or_default();
+        match db.authenticate_admin(&username, &password) {
+            Ok(Some(id)) => {
+                if let Ok(token) = db.create_admin_session(id) {
+                    let cookie = format!("session={}; Path=/; HttpOnly; Max-Age=604800", token);
+                    return (redirect_status(), "text/html; charset=utf-8", redirect_body("/dashboard"), Some(cookie));
+                }
+                return (bad(), "text/html; charset=utf-8", simple_page("Login", "Session creation failed."), None);
+            }
+            _ => return (bad(), "text/html; charset=utf-8", simple_page("Login", "Invalid credentials."), None),
+        }
+    }
+    if method == "GET" && path == "/logout" {
+        return (redirect_status(), "text/html; charset=utf-8", redirect_body("/login"), Some("session=; Path=/; HttpOnly; Max-Age=0".to_string()));
+    }
+
+    if !authed {
+        return redirect("/login");
+    }
+
+    if method == "GET" && path == "/dashboard" {
+        return (ok(), "text/html; charset=utf-8", dashboard_html(db, sessions), None);
+    }
+    if method == "GET" && path == "/users" {
+        return (ok(), "text/html; charset=utf-8", users_html(db), None);
+    }
+    if method == "POST" && path == "/users" {
+        let username = extract_form_field(request, "username").unwrap_or_default();
+        let password = extract_form_field(request, "password").unwrap_or_default();
+        let assigned_ip = extract_form_field(request, "assigned_ip").unwrap_or_default();
+        let assigned_ip = if assigned_ip.trim().is_empty() { None } else { Some(assigned_ip) };
+        if username.trim().is_empty() || password.is_empty() {
+            return (bad(), "text/html; charset=utf-8", simple_page("Users", "Username and password are required."), None);
+        }
+        use argon2::{Argon2, PasswordHasher};
+        use argon2::password_hash::SaltString;
+        let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+        let hash = Argon2::default().hash_password(password.as_bytes(), &salt).unwrap().to_string();
+        let _ = db.create_user(&username, &hash, assigned_ip.as_deref());
+        return redirect("/users");
+    }
+    if method == "POST" && path == "/users/update" {
+        let id: i64 = extract_form_field(request, "id").unwrap_or_default().parse().unwrap_or(0);
+        let assigned_ip = extract_form_field(request, "assigned_ip").unwrap_or_default();
+        let assigned_ip = if assigned_ip.trim().is_empty() { None } else { Some(assigned_ip) };
+        let allowed_raw = extract_form_field(request, "allowed").unwrap_or_default();
+        let allowed = allowed_raw == "1" || allowed_raw == "on" || allowed_raw == "true";
+        let _ = db.update_user(id, assigned_ip.as_deref(), allowed);
+        let new_pw = extract_form_field(request, "password").unwrap_or_default();
+        if !new_pw.is_empty() {
+            use argon2::{Argon2, PasswordHasher};
+            use argon2::password_hash::SaltString;
+            let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+            let hash = Argon2::default().hash_password(new_pw.as_bytes(), &salt).unwrap().to_string();
+            let _ = db.set_user_password(id, &hash);
+        }
+        return redirect("/users");
+    }
+    if method == "POST" && path == "/users/delete" {
+        let id: i64 = extract_form_field(request, "id").unwrap_or_default().parse().unwrap_or(0);
+        let _ = db.delete_user(id);
+        return redirect("/users");
+    }
+    if method == "GET" && path == "/metrics" {
+        let user_id = query_param(query, "user_id").and_then(|v| v.parse::<i64>().ok());
+        return (ok(), "text/html; charset=utf-8", metrics_html(db, user_id), None);
+    }
+
+    if method == "GET" && path == "/api/users" {
+        let users = db.list_users().unwrap_or_default();
+        let arr: Vec<serde_json::Value> = users.into_iter().map(|(id, username, ip, allowed)| {
+            serde_json::json!({"id": id, "username": username, "assigned_ip": ip, "allowed": allowed})
+        }).collect();
+        let body = serde_json::to_string(&serde_json::json!({"users": arr})).unwrap_or_default();
+        return (ok(), "application/json", body, None);
+    }
+    if method == "GET" && path == "/api/online" {
+        let mut online: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
+        if let Ok(table) = sessions.lock() {
+            for c in table.values() {
+                if c.last_seen.elapsed() < CLIENT_TIMEOUT {
+                    online.entry(c.user_id).or_insert(c.ip.to_string());
+                }
+            }
+        }
+        let arr: Vec<serde_json::Value> = online.into_iter().map(|(uid, ip)| {
+            serde_json::json!({"user_id": uid, "virtual_ip": ip})
+        }).collect();
+        let body = serde_json::to_string(&serde_json::json!({"online": arr})).unwrap_or_default();
+        return (ok(), "application/json", body, None);
+    }
+    if method == "GET" && path == "/api/sessions" {
+        let sessions_list = db.list_sessions(50).unwrap_or_default();
+        let arr: Vec<serde_json::Value> = sessions_list.into_iter().map(|(id, username, ip, transport, connected_at, disconnected_at)| {
+            serde_json::json!({"id": id, "username": username, "ip": ip, "transport": transport, "connected_at": connected_at, "disconnected_at": disconnected_at})
+        }).collect();
+        let body = serde_json::to_string(&serde_json::json!({"sessions": arr})).unwrap_or_default();
+        return (ok(), "application/json", body, None);
+    }
+    if method == "GET" && path == "/api/metrics" {
+        let uid = query_param(query, "user_id").and_then(|v| v.parse::<i64>().ok());
+        let m = db.list_metrics(uid, 100).unwrap_or_default();
+        let arr: Vec<serde_json::Value> = m.into_iter().map(|(id, user_id, username, rtt, loss, recorded_at)| {
+            serde_json::json!({"id": id, "user_id": user_id, "username": username, "rtt_ms": rtt, "loss_ratio": loss, "recorded_at": recorded_at})
+        }).collect();
+        let body = serde_json::to_string(&serde_json::json!({"metrics": arr})).unwrap_or_default();
+        return (ok(), "application/json", body, None);
+    }
+
+    (not_found_status(), "text/html; charset=utf-8", simple_page("404", "Page not found."), None)
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name { return Some(url_decode(v)); }
+        }
+    }
+    None
+}
+
+const CSS: &str = r#"
+:root{--bg:#0b1020;--bg2:#121a30;--card:#16203a;--card2:#1b2746;--border:#26345a;--fg:#e9f0fc;--muted:#9aa9c7;--accent:#4f8cff;--accent2:#6ea0ff;--danger:#e5536b;--ok:#3dd294;--warn:#f0b429}
+*{box-sizing:border-box}
+body{margin:0;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(1200px 600px at 10% -10%,#1b2a52 0%,var(--bg) 60%);color:var(--fg);min-height:100vh}
+a{color:var(--accent2);text-decoration:none}
+a:hover{text-decoration:underline}
+.app{display:grid;grid-template-columns:240px 1fr;min-height:100vh}
+.sidebar{background:linear-gradient(180deg,#10172b,#0b1020);border-right:1px solid var(--border);padding:24px 16px;position:sticky;top:0;height:100vh}
+.brand{font-size:18px;font-weight:800;letter-spacing:.5px;margin-bottom:4px}
+.brand span{color:var(--accent)}
+.sub{font-size:12px;color:var(--muted);margin-bottom:24px}
+.nav a{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;color:var(--muted);margin-bottom:4px;font-size:14px}
+.nav a.active,.nav a:hover{background:var(--card2);color:var(--fg)}
+.nav a .dot{width:8px;height:8px;border-radius:50%;background:var(--border)}
+.nav a.active .dot{background:var(--accent)}
+.main{padding:28px 32px}
+.topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px}
+.topbar h1{margin:0;font-size:24px}
+.topbar p{margin:4px 0 0;color:var(--muted);font-size:13px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:20px;margin-bottom:20px;box-shadow:0 10px 30px rgba(0,0,0,.25)}
+.card h2{margin:0 0 12px;font-size:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:20px}
+.stat{background:var(--card2);border:1px solid var(--border);border-radius:14px;padding:16px}
+.stat .label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px}
+.stat .value{font-size:26px;font-weight:700;margin-top:6px}
+.stat .hint{font-size:12px;color:var(--muted);margin-top:4px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--border)}
+th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px;font-weight:600}
+tr:hover td{background:rgba(255,255,255,.02)}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}
+.badge.ok{background:rgba(61,210,148,.15);color:var(--ok)}
+.badge.off{background:rgba(229,83,107,.15);color:var(--danger)}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;align-items:end}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}
+input,select{width:100%;padding:9px 11px;border-radius:9px;border:1px solid var(--border);background:#0f1629;color:var(--fg);font-size:14px}
+button,.btn{background:var(--accent);color:#fff;border:none;padding:9px 16px;border-radius:9px;cursor:pointer;font-size:14px;font-weight:600}
+button:hover{filter:brightness(1.1)}
+button.danger{background:var(--danger)}
+button.ghost{background:var(--card2);color:var(--fg)}
+.inline{display:inline}
+.actions{display:flex;gap:8px}
+.empty{color:var(--muted);padding:24px;text-align:center}
+.auth-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.auth-card{width:100%;max-width:400px;background:var(--card);border:1px solid var(--border);border-radius:20px;padding:32px;box-shadow:0 20px 60px rgba(0,0,0,.35)}
+.auth-card h1{margin:0 0 6px;font-size:22px}
+.auth-card p{color:var(--muted);margin:0 0 20px;font-size:13px}
+.auth-card .field{margin-bottom:14px}
+@media(max-width:760px){.app{grid-template-columns:1fr}.sidebar{position:relative;height:auto}}
+"#;
+
+fn shell(active: &str, title: &str, body: &str) -> String {
+    let nav = |href: &str, label: &str, key: &str| {
+        let cls = if active == key { "active" } else { "" };
+        format!(r#"<a class="{}" href="{}"><span class="dot"></span>{}</a>"#, cls, href, label)
+    };
+    format!(r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} · MagicLAN</title><style>{css}</style></head><body><div class="app"><aside class="sidebar"><div class="brand">Magic<span>LAN</span></div><div class="sub">Admin console</div><nav class="nav">{n1}{n2}{n3}{n4}</nav></aside><main class="main">{body}</main></div></body></html>"#,
+        title=title, css=CSS,
+        n1=nav("/dashboard","Dashboard","dashboard"),
+        n2=nav("/users","Users","users"),
+        n3=nav("/metrics","Metrics","metrics"),
+        n4=r#"<a href="/logout"><span class="dot"></span>Logout</a>"#)
+}
+
+fn auth_shell(title: &str, body: &str) -> String {
+    format!(r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} · MagicLAN</title><style>{css}</style></head><body><div class="auth-wrap"><div class="auth-card">{body}</div></div></body></html>"#, title=title, css=CSS, body=body)
+}
+
+fn simple_page(title: &str, msg: &str) -> String {
+    auth_shell(title, &format!(r#"<h1>{}</h1><p>{}</p><p><a href="/">Back</a></p>"#, title, msg))
+}
+
+fn setup_page_html() -> String {
+    auth_shell("Setup", r#"<h1>First-time setup</h1><p>Create the administrator account.</p>
+    <form method="POST" action="/setup">
+      <div class="field"><label>Username</label><input name="username" required autofocus></div>
+      <div class="field"><label>Password</label><input name="password" type="password" required></div>
+      <button type="submit" style="width:100%">Create admin</button>
+    </form>"#)
+}
+
+fn login_page_html() -> String {
+    auth_shell("Login", r#"<h1>Admin login</h1><p>Sign in to manage MagicLAN.</p>
+    <form method="POST" action="/login">
+      <div class="field"><label>Username</label><input name="username" required autofocus></div>
+      <div class="field"><label>Password</label><input name="password" type="password" required></div>
+      <button type="submit" style="width:100%">Sign in</button>
+    </form>"#)
+}
+
+fn dashboard_html(db: &std::sync::Arc<crate::db::Database>, sessions: &Sessions) -> String {
+    let users = db.list_users().unwrap_or_default();
+    let total_users = users.len();
+    let allowed = users.iter().filter(|u| u.3).count();
+    let mut online_ids = std::collections::HashSet::new();
+    let mut online_list: Vec<(i64, String)> = Vec::new();
+    if let Ok(table) = sessions.lock() {
+        for c in table.values() {
+            if c.last_seen.elapsed() < CLIENT_TIMEOUT {
+                if online_ids.insert(c.user_id) {
+                    online_list.push((c.user_id, c.ip.to_string()));
+                }
+            }
+        }
+    }
+    let online_count = online_ids.len();
+    let sess = db.list_sessions(8).unwrap_or_default();
+    let recent_rows: String = sess.into_iter().map(|(id, username, ip, transport, connected_at, disconnected_at)| {
+        let status = if disconnected_at.is_none() { r#"<span class="badge ok">open</span>"# } else { r#"<span class="badge off">closed</span>"# };
+        format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", id, username, ip, transport, connected_at, status)
+    }).collect();
+    let online_rows: String = if online_list.is_empty() {
+        r#"<tr><td colspan="2" class="empty">No clients connected</td></tr>"#.to_string()
+    } else {
+        online_list.into_iter().map(|(uid, ip)| {
+            let name = users.iter().find(|u| u.0 == uid).map(|u| u.1.clone()).unwrap_or_else(|| format!("user {}", uid));
+            format!("<tr><td>{}</td><td>{}</td></tr>", name, ip)
+        }).collect()
+    };
+    let body = format!(r#"
+      <div class="topbar"><div><h1>Dashboard</h1><p>Relay overview and live sessions</p></div></div>
+      <div class="grid">
+        <div class="stat"><div class="label">Total users</div><div class="value">{total_users}</div><div class="hint">{allowed} allowed</div></div>
+        <div class="stat"><div class="label">Online clients</div><div class="value">{online_count}</div><div class="hint">active sessions</div></div>
+        <div class="stat"><div class="label">Database</div><div class="value">SQLite</div><div class="hint">magic-lan.db</div></div>
+        <div class="stat"><div class="label">Transport</div><div class="value">UDP/TCP/TLS</div><div class="hint">multi-path</div></div>
+      </div>
+      <div class="card"><h2>Online clients</h2><table><thead><tr><th>User</th><th>Virtual IP</th></tr></thead><tbody>{online_rows}</tbody></table></div>
+      <div class="card"><h2>Recent sessions</h2><table><thead><tr><th>ID</th><th>User</th><th>IP</th><th>Transport</th><th>Connected</th><th>Status</th></tr></thead><tbody>{recent_rows}</tbody></table></div>
+    "#, total_users=total_users, allowed=allowed, online_count=online_count, online_rows=online_rows, recent_rows=recent_rows);
+    shell("dashboard", "Dashboard", &body)
+}
+
+fn users_html(db: &std::sync::Arc<crate::db::Database>) -> String {
+    let users = db.list_users().unwrap_or_default();
+    let rows: String = users.into_iter().map(|(id, username, ip, allowed)| {
+        let badge = if allowed { r#"<span class="badge ok">allowed</span>"# } else { r#"<span class="badge off">blocked</span>"# };
+        let ipval = ip.clone().unwrap_or_default();
+        format!(r#"<tr>
+          <td>{id}</td><td>{username}</td><td>{ip}</td><td>{badge}</td>
+          <td>
+            <form method="POST" action="/users/update" class="inline">
+              <input type="hidden" name="id" value="{id}">
+              <input name="assigned_ip" value="{ipval}" placeholder="192.168.77.x" style="width:130px">
+              <label style="display:inline;margin-left:6px"><input type="checkbox" name="allowed" {chk} style="width:auto"> allowed</label>
+              <input name="password" type="password" placeholder="new password" style="width:120px">
+              <button type="submit" class="ghost">Save</button>
+            </form>
+            <form method="POST" action="/users/delete" class="inline" onsubmit="return confirm('Delete user?')">
+              <input type="hidden" name="id" value="{id}">
+              <button type="submit" class="danger">Delete</button>
+            </form>
+          </td>
+        </tr>"#, id=id, username=username, ip=ip.unwrap_or_else(|| "—".into()), badge=badge, ipval=ipval, chk=if allowed {"checked"} else {""})
+    }).collect();
+    let body = format!(r#"
+      <div class="topbar"><div><h1>Users</h1><p>Manage accounts, IPs and access</p></div></div>
+      <div class="card">
+        <h2>Add user</h2>
+        <form method="POST" action="/users">
+          <div class="form-grid">
+            <div><label>Username</label><input name="username" required></div>
+            <div><label>Password</label><input name="password" type="password" required></div>
+            <div><label>Assigned IP (optional)</label><input name="assigned_ip" placeholder="192.168.77.10"></div>
+            <div><button type="submit">Create user</button></div>
+          </div>
+        </form>
+      </div>
+      <div class="card">
+        <h2>All users</h2>
+        <table><thead><tr><th>ID</th><th>Username</th><th>Assigned IP</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+        {rows}
+        </tbody></table>
+        {empty}
+      </div>
+    "#, rows=rows, empty=if rows.is_empty() { r#"<p class="empty">No users yet</p>"# } else { "" });
+    shell("users", "Users", &body)
+}
+
+fn metrics_html(db: &std::sync::Arc<crate::db::Database>, user_id: Option<i64>) -> String {
+    let users = db.list_users().unwrap_or_default();
+    let metrics = db.list_metrics(user_id, 50).unwrap_or_default();
+    let options: String = users.iter().map(|(id, username, _, _)| {
+        let sel = if Some(*id) == user_id { "selected" } else { "" };
+        format!(r#"<option value="{}" {}>{}</option>"#, id, sel, username)
+    }).collect();
+    let rows: String = metrics.into_iter().map(|(id, _uid, username, rtt, loss, recorded_at)| {
+        format!("<tr><td>{}</td><td>{}</td><td>{:.1}</td><td>{:.1}%</td><td>{}</td></tr>", id, username, rtt, loss*100.0, recorded_at)
+    }).collect();
+    let body = format!(r#"
+      <div class="topbar"><div><h1>Metrics</h1><p>RTT and packet loss per user</p></div></div>
+      <div class="card">
+        <form method="GET" action="/metrics" style="display:flex;gap:12px;align-items:end">
+          <div style="flex:1"><label>Filter by user</label><select name="user_id"><option value="">All users</option>{options}</select></div>
+          <button type="submit">Apply</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2>Recent measurements</h2>
+        <table><thead><tr><th>ID</th><th>User</th><th>RTT (ms)</th><th>Loss</th><th>Recorded</th></tr></thead><tbody>{rows}</tbody></table>
+        {empty}
+      </div>
+      <div class="card">
+        <h2>Notes</h2>
+        <p style="color:var(--muted);font-size:13px;margin:0">Metrics are recorded from relay sessions. Live RTT/loss collection depends on client heartbeats; charts will populate as data arrives.</p>
+      </div>
+    "#, options=options, rows=rows, empty=if rows.is_empty() { r#"<p class="empty">No metrics recorded yet</p>"# } else { "" });
+    shell("metrics", "Metrics", &body)
+}
+
+fn ok() -> String { "200 OK".into() }
+fn bad() -> String { "400 Bad Request".into() }
+fn redirect_status() -> String { "303 See Other".into() }
+fn not_found_status() -> String { "404 Not Found".into() }
+
+fn redirect(loc: &str) -> (String, &'static str, String, Option<String>) {
+    (redirect_status(), "text/html; charset=utf-8", redirect_body(loc), None)
+}
+fn redirect_body(loc: &str) -> String {
+    format!(r#"<meta http-equiv="refresh" content="0; url={}">"#, loc)
 }

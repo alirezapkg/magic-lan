@@ -97,6 +97,83 @@ impl Database {
         Ok(out)
     }
 
+    pub fn get_user(&self, id: i64) -> Result<Option<(i64, String, Option<String>, bool)>, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let mut stmt = conn.prepare("SELECT id, username, assigned_ip, allowed FROM users WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
+        let row = stmt.query_row(rusqlite::params![id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)? != 0))
+        });
+        match row {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn update_user(&self, id: i64, assigned_ip: Option<&str>, allowed: bool) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        conn.execute("UPDATE users SET assigned_ip = ?1, allowed = ?2 WHERE id = ?3",
+            rusqlite::params![assigned_ip, if allowed { 1 } else { 0 }, id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_user(&self, id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        conn.execute("DELETE FROM users WHERE id = ?1", rusqlite::params![id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_user_password(&self, id: i64, password_hash: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", rusqlite::params![password_hash, id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_sessions(&self, limit: i64) -> Result<Vec<(i64, String, String, String, String, Option<String>)>, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let mut stmt = conn.prepare(
+            "SELECT s.id, u.username, s.ip, s.transport, s.connected_at, s.disconnected_at
+             FROM sessions s JOIN users u ON u.id = s.user_id
+             ORDER BY s.id DESC LIMIT ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(rusqlite::params![limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?))
+        }).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows { out.push(row.map_err(|e| e.to_string())?); }
+        Ok(out)
+    }
+
+    pub fn list_metrics(&self, user_id: Option<i64>, limit: i64) -> Result<Vec<(i64, i64, String, f64, f64, String)>, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let sql = if user_id.is_some() {
+            "SELECT m.id, s.user_id, u.username, m.rtt_ms, m.loss_ratio, m.recorded_at
+             FROM metrics m JOIN sessions s ON s.id = m.session_id JOIN users u ON u.id = s.user_id
+             WHERE s.user_id = ?1 ORDER BY m.id DESC LIMIT ?2"
+        } else {
+            "SELECT m.id, s.user_id, u.username, m.rtt_ms, m.loss_ratio, m.recorded_at
+             FROM metrics m JOIN sessions s ON s.id = m.session_id JOIN users u ON u.id = s.user_id
+             ORDER BY m.id DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        if let Some(uid) = user_id {
+            let rows = stmt.query_map(rusqlite::params![uid, limit], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, String>(5)?))
+            }).map_err(|e| e.to_string())?;
+            for row in rows { out.push(row.map_err(|e| e.to_string())?); }
+        } else {
+            let rows = stmt.query_map(rusqlite::params![limit], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, String>(5)?))
+            }).map_err(|e| e.to_string())?;
+            for row in rows { out.push(row.map_err(|e| e.to_string())?); }
+        }
+        Ok(out)
+    }
+
     pub fn admin_count(&self) -> Result<i64, String> {
         let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM admins", [], |r| r.get(0)).map_err(|e| e.to_string())?;

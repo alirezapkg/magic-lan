@@ -462,6 +462,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "magic-lan-common"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "magic-lan-server"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "bytes",
+ "hyper",
+ "hyper-util",
+ "magic-lan-common",
+ "rand",
+ "rusqlite",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tower-http",
+]
+
+[[package]]
 name = "matchit"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -656,38 +688,6 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
-]
-
-[[package]]
-name = "rustlan-common"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "serde",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "rustlan-server"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "axum",
- "bytes",
- "hyper",
- "hyper-util",
- "rand",
- "rusqlite",
- "rustlan-common",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tower",
- "tower-http",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use rustlan_common::{
+use magic_lan_common::{
     choose_transport, AppConfig, HandshakeRequest, MessageType, Packet, PathQuality,
     TransportCandidate, TransportKind, TransportMode,
 };
@@ -149,7 +149,7 @@ async fn probe_candidate(candidate: TransportCandidate, token: String) -> Result
 async fn probe_udp(address: SocketAddr, token: &str, _nonce: u64) -> Result<HandshakeResponse, String> {
     let bind = if address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
     let socket = UdpSocket::bind(bind).await.map_err(|e| e.to_string())?;
-    let request = HandshakeRequest { username: "user".into(), password: token.into(), requested_ip: None, client_name: "rustlan-desktop".into(), transports: vec![TransportKind::Udp] };
+    let request = HandshakeRequest { username: "user".into(), password: token.into(), requested_ip: None, client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Udp] };
     let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     let packet = Packet::new(MessageType::HandshakeRequest, body).encode().map_err(|e| e.to_string())?;
     socket.send_to(&packet, address).await.map_err(|e| e.to_string())?;
@@ -163,7 +163,7 @@ async fn probe_udp(address: SocketAddr, token: &str, _nonce: u64) -> Result<Hand
 async fn probe_tcp(address: SocketAddr, token: &str, _nonce: u64) -> Result<HandshakeResponse, String> {
     let mut stream = timeout(Duration::from_secs(2), TcpStream::connect(address)).await.map_err(|_| "connect timeout".to_string())?.map_err(|e| e.to_string())?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
-    let request = HandshakeRequest { username: "user".into(), password: token.into(), requested_ip: None, client_name: "rustlan-desktop".into(), transports: vec![TransportKind::Tcp] };
+    let request = HandshakeRequest { username: "user".into(), password: token.into(), requested_ip: None, client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tcp] };
     let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     let frame = Packet::new(MessageType::HandshakeRequest, body).encode_stream_frame().map_err(|e| e.to_string())?;
     stream.write_all(&frame).await.map_err(|e| e.to_string())?;
@@ -191,7 +191,7 @@ async fn probe_tls(address: SocketAddr, server_name: Option<&str>, token: &str, 
     let config = rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(std::sync::Arc::new(NoVerifier)).with_no_client_auth();
     let connector = TlsConnector::from(std::sync::Arc::new(config));
     let mut stream = timeout(Duration::from_secs(3), connector.connect(sni, tokio::net::TcpStream::connect(address).await.map_err(|e| e.to_string())?)).await.map_err(|_| "tls connect timeout".to_string())?.map_err(|e| e.to_string())?;
-    let request = HandshakeRequest { username: "user".into(), password: token.into(), requested_ip: None, client_name: "rustlan-desktop".into(), transports: vec![TransportKind::Tls] };
+    let request = HandshakeRequest { username: "user".into(), password: token.into(), requested_ip: None, client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tls] };
     let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     let frame = Packet::new(MessageType::HandshakeRequest, body).encode_stream_frame().map_err(|e| e.to_string())?;
     stream.write_all(&frame).await.map_err(|e| e.to_string())?;

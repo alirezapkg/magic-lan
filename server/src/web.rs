@@ -129,7 +129,7 @@ async fn dashboard(State(state): State<WebState>, headers: axum::http::HeaderMap
             return Html(r#"<!DOCTYPE html><html><head><title>Dashboard</title>
 <style>body{font-family:sans-serif;margin:2rem;background:#0d121e;color:#e9f0fc}
 h1{color:#6ea0ff}a{color:#6ea0ff}</style></head><body>
-<h1>Dashboard</h1><p>Welcome to RustLAN admin panel.</p>
+<h1>Dashboard</h1><p>Welcome to MagicLAN admin panel.</p>
 <p><a href="/api/users">View users (JSON)</a> | <a href="/logout">Logout</a></p>
 </body></html>"#).into_response();
         }

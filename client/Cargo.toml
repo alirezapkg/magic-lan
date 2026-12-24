@@ -3,7 +3,7 @@ resolver = "3"
 members = ["."]
 
 [package]
-name = "rustlan-client"
+name = "magic-lan-client"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
@@ -15,7 +15,7 @@ codegen-units = 1
 strip = true
 
 [dependencies]
-rustlan-common = { path = "../crates/common" }
+magic-lan-common = { path = "../crates/common" }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

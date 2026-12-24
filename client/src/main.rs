@@ -2,14 +2,14 @@ mod engine;
 
 use eframe::egui;
 use engine::{ClientStatus, EngineCommand, EngineEvent};
-use rustlan_common::{AppConfig, TransportMode};
+use magic_lan_common::{AppConfig, TransportMode};
 use tokio::sync::mpsc;
 
 fn main() -> eframe::Result<()> {
     let (config, config_path) = match AppConfig::load_or_create_default() {
         Ok(value) => value,
         Err(error) => {
-            eprintln!("Failed to load RustLAN config: {error}");
+            eprintln!("Failed to load MagicLAN config: {error}");
             std::process::exit(2);
         }
     };
@@ -25,7 +25,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "RustLAN",
+        "MagicLAN",
         native_options,
         Box::new(move |cc| Ok(Box::new(RustLanApp::new(cc, config, config_path, command_tx, event_rx, runtime)))),
     )
@@ -61,9 +61,9 @@ impl RustLanApp {
         visuals.selection.bg_fill = egui::Color32::from_rgb(58, 105, 205);
         cc.egui_ctx.set_visuals(visuals);
         let server_address = config.transport.candidates.first().map(|candidate| match candidate {
-            rustlan_common::TransportCandidate::Udp { address, .. }
-            | rustlan_common::TransportCandidate::Tcp { address, .. }
-            | rustlan_common::TransportCandidate::Tls { address, .. } => address.clone(),
+            magic_lan_common::TransportCandidate::Udp { address, .. }
+            | magic_lan_common::TransportCandidate::Tcp { address, .. }
+            | magic_lan_common::TransportCandidate::Tls { address, .. } => address.clone(),
         }).unwrap_or_default();
         let token = config.security.token.clone().unwrap_or_default();
         Self {
@@ -121,7 +121,7 @@ impl eframe::App for RustLanApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("RUSTLAN").size(12.0).strong().color(egui::Color32::from_rgb(110, 160, 255)));
+                        ui.label(egui::RichText::new("MAGICLAN").size(12.0).strong().color(egui::Color32::from_rgb(110, 160, 255)));
                         ui.label(egui::RichText::new("Your private game network").size(25.0).strong().color(egui::Color32::WHITE));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

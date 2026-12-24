@@ -1,5 +1,5 @@
 # RustLAN client configuration
-# Copy beside rustlan-client as rustlan.toml. The GUI asks for room token at connect time.
+# Copy beside magic-lan-client as magic-lan.toml. The GUI asks for room token at connect time.
 
 [network]
 subnet = "192.168.77.0/24"
