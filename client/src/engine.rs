@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+mod tun;
+#[cfg(target_os = "linux")]
+mod routes;
 use bytes::Bytes;
 use magic_lan_common::{
     choose_transport, AppConfig, HandshakeRequest, MessageType, Packet, PathQuality,
@@ -86,10 +90,21 @@ async fn run_engine(config: AppConfig, mut commands: mpsc::Receiver<EngineComman
                             transport: Some(result.kind),
                             candidate_id: Some(result.candidate_id.clone()),
                             rtt_ms: Some(result.quality.rtt_ms),
-                            message: format!("Selected {} ({:.1} ms); tunnel backend pending", result.candidate_id, result.quality.rtt_ms),
+                            message: format!("Selected {} ({:.1} ms); starting tunnel", result.candidate_id, result.quality.rtt_ms),
                         };
                         send_status(&events, status).await;
-                        let _ = events.send(EngineEvent::Log(format!("Selected path {}, but TUN/data forwarding is not yet implemented", result.candidate_id))).await;
+                        #[cfg(target_os = "linux")]
+                        {
+                            let cfg = config.clone();
+                            let ev = events.clone();
+                            let tk = token.clone();
+                            let res = result;
+                            tokio::spawn(async move { run_tunnel(cfg, tk, res, ev).await });
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = events.send(EngineEvent::Log(format!("Selected path {}, but TUN/data forwarding is not yet implemented on this platform", result.candidate_id))).await;
+                        }
                     }
                     Err(error) => send_status(&events, ClientStatus { message: error, ..Default::default() }).await,
                 }
@@ -240,4 +255,152 @@ fn candidate_address(candidate: &TransportCandidate) -> &str {
 
 fn resolve(address: &str) -> Result<SocketAddr, String> {
     address.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or_else(|| format!("could not resolve {address}"))
+}
+
+#[cfg(target_os = "linux")]
+async fn run_tunnel(config: AppConfig, token: String, result: ProbeResult, events: mpsc::Sender<EngineEvent>) {
+    use tun::Tun;
+    use routes::RouteGuard;
+    use bytes::Bytes;
+    use std::net::ToSocketAddrs;
+
+    let candidate = config.transport.candidates.iter().find(|c| c.id() == result.candidate_id).cloned();
+    let Some(candidate) = candidate else {
+        let _ = events.send(EngineEvent::Log("selected candidate disappeared".into())).await;
+        return;
+    };
+    let addr_str = candidate_address(&candidate);
+    let Some(relay_addr) = addr_str.to_socket_addrs().ok().and_then(|mut i| i.next()) else {
+        let _ = events.send(EngineEvent::Log(format!("cannot resolve {addr_str}"))).await;
+        return;
+    };
+
+    let assigned = result.response.assigned_ip;
+    let prefix = result.response.subnet_prefix;
+    let mtu = result.response.mtu as u16;
+    let subnet = config.network.subnet.clone();
+
+    let tun = match Tun::open("magiclan0", mtu) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = events.send(EngineEvent::Log(format!("TUN open failed: {e}"))).await;
+            return;
+        }
+    };
+    let mut routes = RouteGuard::new();
+    if let Err(e) = routes.configure(tun.name(), &assigned.to_string(), prefix, mtu, &subnet) {
+        let _ = events.send(EngineEvent::Log(format!("route config failed: {e}"))).await;
+        return;
+    }
+    let _ = events.send(EngineEvent::Log(format!("TUN {} configured with {}", tun.name(), assigned))).await;
+
+    match result.kind {
+        TransportKind::Udp => {
+            let socket = match UdpSocket::bind("0.0.0.0:0").await {
+                Ok(s) => s,
+                Err(e) => { let _ = events.send(EngineEvent::Log(e.to_string())).await; return; }
+            };
+            if let Err(e) = socket.connect(relay_addr).await {
+                let _ = events.send(EngineEvent::Log(e.to_string())).await; return;
+            }
+            let req = HandshakeRequest { username: "user".into(), password: token.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Udp] };
+            let body = serde_json::to_vec(&req).unwrap();
+            let pkt = Packet::new(MessageType::HandshakeRequest, body).encode().unwrap();
+            if socket.send(&pkt).await.is_err() { return; }
+            let mut buf = [0u8; 2048];
+            let n = match timeout(Duration::from_secs(3), socket.recv(&mut buf)).await {
+                Ok(Ok(n)) => n, _ => { let _ = events.send(EngineEvent::Log("handshake timeout".into())).await; return; }
+            };
+            let _ = Packet::decode(Bytes::copy_from_slice(&buf[..n]));
+
+            let mut tbuf = vec![0u8; 4096];
+            let mut ubuf = vec![0u8; 4096];
+            loop {
+                tokio::select! {
+                    r = tun.read(&mut tbuf) => {
+                        match r {
+                            Ok(n) if n > 0 => {
+                                let p = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode().unwrap();
+                                let _ = socket.send(&p).await;
+                            }
+                            _ => break,
+                        }
+                    }
+                    r = socket.recv(&mut ubuf) => {
+                        match r {
+                            Ok(n) if n > 0 => {
+                                if let Ok(pkt) = Packet::decode(Bytes::copy_from_slice(&ubuf[..n])) {
+                                    if pkt.message_type == MessageType::Data {
+                                        let _ = tun.write(&pkt.body).await;
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+        TransportKind::Tcp => {
+            let mut stream = match timeout(Duration::from_secs(3), TcpStream::connect(relay_addr)).await {
+                Ok(Ok(s)) => s, _ => { let _ = events.send(EngineEvent::Log("tcp connect failed".into())).await; return; }
+            };
+            stream.set_nodelay(true).ok();
+            let req = HandshakeRequest { username: "user".into(), password: token.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tcp] };
+            let body = serde_json::to_vec(&req).unwrap();
+            let frame = Packet::new(MessageType::HandshakeRequest, body).encode_stream_frame().unwrap();
+            if stream.write_all(&frame).await.is_err() { return; }
+            let mut size = [0u8;2];
+            if stream.read_exact(&mut size).await.is_err() { return; }
+            let len = usize::from(u16::from_be_bytes(size));
+            let mut buf = vec![0u8; len];
+            if stream.read_exact(&mut buf).await.is_err() { return; }
+            let _ = Packet::decode(Bytes::from(buf));
+
+            let (mut reader, mut writer) = stream.into_split();
+            let mut tbuf = vec![0u8; 4096];
+            let mut rbuf = vec![0u8; 4096];
+            loop {
+                tokio::select! {
+                    r = tun.read(&mut tbuf) => {
+                        match r {
+                            Ok(n) if n > 0 => {
+                                let frame = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode_stream_frame().unwrap();
+                                let _ = writer.write_all(&frame).await;
+                            }
+                            _ => break,
+                        }
+                    }
+                    r = read_one_frame(&mut reader, &mut rbuf) => {
+                        match r {
+                            Ok(Some(pkt)) if pkt.message_type == MessageType::Data => {
+                                let _ = tun.write(&pkt.body).await;
+                            }
+                            Ok(None) => break,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+        TransportKind::Tls => {
+            let _ = events.send(EngineEvent::Log("TLS tunnel not yet implemented on Linux".into())).await;
+        }
+    }
+    let _ = events.send(EngineEvent::Log("tunnel stopped".into())).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R, buf: &mut [u8]) -> Result<Option<Packet>, String> {
+    use tokio::io::AsyncReadExt;
+    let mut size = [0u8; 2];
+    match reader.read_exact(&mut size).await {
+        Ok(_) => {}
+        Err(_) => return Ok(None),
+    }
+    let len = usize::from(u16::from_be_bytes(size));
+    if len > buf.len() { return Err("frame too large".into()); }
+    if reader.read_exact(&mut buf[..len]).await.is_err() { return Ok(None); }
+    Ok(Packet::decode(Bytes::copy_from_slice(&buf[..len])).ok())
 }
