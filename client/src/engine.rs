@@ -311,8 +311,9 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             if socket.send(&pkt).await.is_err() { return; }
             let mut buf = [0u8; 2048];
             let n = match timeout(Duration::from_secs(3), socket.recv(&mut buf)).await {
-                Ok(Ok(n)) => n, _ => { let _ = events.send(EngineEvent::Log("handshake timeout".into())).await; return; }
+                Ok(Ok(n)) => n, _ => { let _ = events.send(EngineEvent::Log("UDP handshake timeout".into())).await; return; }
             };
+            let _ = events.send(EngineEvent::Log(format!("UDP handshake response {} bytes", n))).await;
             let _ = Packet::decode(Bytes::copy_from_slice(&buf[..n]));
 
             let mut tbuf = vec![0u8; 4096];
