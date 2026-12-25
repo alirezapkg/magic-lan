@@ -318,8 +318,14 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
 
             let mut tbuf = vec![0u8; 4096];
             let mut ubuf = vec![0u8; 4096];
+            let mut ka = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tokio::select! {
+                    _ = ka.tick() => {
+                        if let Ok(p) = Packet::new(MessageType::Ping, Bytes::new()).encode() {
+                            let _ = socket.send(&p).await;
+                        }
+                    }
                     r = tun.read(&mut tbuf) => {
                         match r {
                             Ok(n) if n > 0 => {
@@ -333,8 +339,9 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                         match r {
                             Ok(n) if n > 0 => {
                                 if let Ok(pkt) = Packet::decode(Bytes::copy_from_slice(&ubuf[..n])) {
-                                    if pkt.message_type == MessageType::Data {
-                                        let _ = tun.write(&pkt.body).await;
+                                    match pkt.message_type {
+                                        MessageType::Data => { let _ = tun.write(&pkt.body).await; }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -363,8 +370,14 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let (mut reader, mut writer) = stream.into_split();
             let mut tbuf = vec![0u8; 4096];
             let mut rbuf = vec![0u8; 4096];
+            let mut ka = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tokio::select! {
+                    _ = ka.tick() => {
+                        if let Ok(frame) = Packet::new(MessageType::Ping, Bytes::new()).encode_stream_frame() {
+                            let _ = writer.write_all(&frame).await;
+                        }
+                    }
                     r = tun.read(&mut tbuf) => {
                         match r {
                             Ok(n) if n > 0 => {
@@ -410,8 +423,14 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let (mut reader, mut writer) = tokio::io::split(stream);
             let mut tbuf = vec![0u8; 4096];
             let mut rbuf = vec![0u8; 4096];
+            let mut ka = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tokio::select! {
+                    _ = ka.tick() => {
+                        if let Ok(frame) = Packet::new(MessageType::Ping, Bytes::new()).encode_stream_frame() {
+                            let _ = writer.write_all(&frame).await;
+                        }
+                    }
                     r = tun.read(&mut tbuf) => {
                         match r {
                             Ok(n) if n > 0 => {
