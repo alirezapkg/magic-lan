@@ -616,7 +616,7 @@ async fn route_http(method: &str, path: &str, query: &str, request: &str, authed
         return (ok(), "text/html; charset=utf-8", dashboard_html(db, sessions), None);
     }
     if method == "GET" && path == "/users" {
-        return (ok(), "text/html; charset=utf-8", users_html(db), None);
+        return (ok(), "text/html; charset=utf-8", users_html(db, sessions), None);
     }
     if method == "POST" && path == "/users" {
         let username = extract_form_field(request, "username").unwrap_or_default();
@@ -846,13 +846,29 @@ fn dashboard_html(db: &std::sync::Arc<crate::db::Database>, sessions: &Sessions)
     shell("dashboard", "Dashboard", &body)
 }
 
-fn users_html(db: &std::sync::Arc<crate::db::Database>) -> String {
+fn users_html(db: &std::sync::Arc<crate::db::Database>, sessions: &Sessions) -> String {
     let users = db.list_users().unwrap_or_default();
+    // online user ids
+    let mut online: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    if let Ok(table) = sessions.lock() {
+        for c in table.values() {
+            if c.last_seen.elapsed() < CLIENT_TIMEOUT {
+                online.insert(c.user_id);
+            }
+        }
+    }
+    let mut last_seen_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (_sid, uname, _ip, _transport, connected_at, disconnected_at) in db.list_sessions(200).unwrap_or_default() {
+        let ts = disconnected_at.unwrap_or(connected_at);
+        last_seen_map.entry(uname).or_insert(ts);
+    }
     let rows: String = users.into_iter().map(|(id, username, ip, allowed)| {
         let badge = if allowed { r#"<span class="badge ok">allowed</span>"# } else { r#"<span class="badge off">blocked</span>"# };
+        let online_badge = if online.contains(&id) { r#"<span class="badge ok">online</span>"# } else { r#"<span class="badge off">offline</span>"# };
+        let last = last_seen_map.get(&username).cloned().unwrap_or_else(|| "—".into());
         let ipval = ip.clone().unwrap_or_default();
         format!(r#"<tr>
-          <td>{id}</td><td>{username}</td><td>{ip}</td><td>{badge}</td>
+          <td>{id}</td><td>{username}</td><td>{ip}</td><td>{badge} {online}</td><td>{last}</td>
           <td>
             <form method="POST" action="/users/update" class="inline">
               <input type="hidden" name="id" value="{id}">
@@ -866,7 +882,7 @@ fn users_html(db: &std::sync::Arc<crate::db::Database>) -> String {
               <button type="submit" class="danger">Delete</button>
             </form>
           </td>
-        </tr>"#, id=id, username=username, ip=ip.unwrap_or_else(|| "—".into()), badge=badge, ipval=ipval, chk=if allowed {"checked"} else {""})
+        </tr>"#, id=id, username=username, ip=ip.unwrap_or_else(|| "—".into()), badge=badge, online=online_badge, last=last, ipval=ipval, chk=if allowed {"checked"} else {""})
     }).collect();
     let body = format!(r#"
       <div class="topbar"><div><h1>Users</h1><p>Manage accounts, IPs and access</p></div></div>
@@ -883,7 +899,7 @@ fn users_html(db: &std::sync::Arc<crate::db::Database>) -> String {
       </div>
       <div class="card">
         <h2>All users</h2>
-        <table><thead><tr><th>ID</th><th>Username</th><th>Assigned IP</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+        <table><thead><tr><th>ID</th><th>Username</th><th>Assigned IP</th><th>Status</th><th>Last seen</th><th>Actions</th></tr></thead><tbody>
         {rows}
         </tbody></table>
         {empty}

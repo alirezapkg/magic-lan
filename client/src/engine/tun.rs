@@ -8,7 +8,8 @@ pub struct Tun {
 }
 
 impl Tun {
-    pub fn open(name: &str, mtu: u16) -> Result<Self, String> {
+    pub fn open(mtu: u16) -> Result<Self, String> {
+        let name = format!("mlan{}", std::process::id() % 10000);
         use std::ffi::CString;
         let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR) };
         if fd < 0 {

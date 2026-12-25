@@ -282,7 +282,7 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
     let mtu = result.response.mtu as u16;
     let subnet = config.network.subnet.clone();
 
-    let tun = match Tun::open("magiclan0", mtu) {
+    let tun = match Tun::open(mtu) {
         Ok(t) => t,
         Err(e) => {
             let _ = events.send(EngineEvent::Log(format!("TUN open failed: {e}"))).await;
