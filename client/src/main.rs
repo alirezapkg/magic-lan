@@ -67,7 +67,7 @@ impl RustLanApp {
             | magic_lan_common::TransportCandidate::Tls { address, .. } => address.clone(),
         }).unwrap_or_default();
         let username = "user".to_string();
-        let password = config.security.token.clone().unwrap_or_default();
+        let password = config.security.token.clone().unwrap_or_else(|| "user".to_string());
         Self {
             transport_mode: config.transport.mode,
             config,
