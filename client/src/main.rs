@@ -35,7 +35,8 @@ struct RustLanApp {
     config: AppConfig,
     config_path: std::path::PathBuf,
     server_address: String,
-    token: String,
+    username: String,
+    password: String,
     transport_mode: TransportMode,
     status: ClientStatus,
     command_tx: mpsc::Sender<EngineCommand>,
@@ -65,12 +66,14 @@ impl RustLanApp {
             | magic_lan_common::TransportCandidate::Tcp { address, .. }
             | magic_lan_common::TransportCandidate::Tls { address, .. } => address.clone(),
         }).unwrap_or_default();
-        let token = config.security.token.clone().unwrap_or_default();
+        let username = "user".to_string();
+        let password = config.security.token.clone().unwrap_or_default();
         Self {
             transport_mode: config.transport.mode,
             config,
             config_path,
-            token,
+            username,
+            password,
             server_address,
             status: ClientStatus::default(),
             command_tx,
@@ -140,9 +143,13 @@ impl eframe::App for RustLanApp {
                         ui.add_space(6.0);
                         ui.add(egui::TextEdit::singleline(&mut self.server_address).hint_text("relay.example.net:42000").desired_width(f32::INFINITY));
                         ui.add_space(14.0);
-                        ui.label(egui::RichText::new("ROOM TOKEN").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
+                        ui.label(egui::RichText::new("USERNAME").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
                         ui.add_space(6.0);
-                        ui.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("Paste room token").desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut self.username).hint_text("user").desired_width(f32::INFINITY));
+                        ui.add_space(14.0);
+                        ui.label(egui::RichText::new("PASSWORD").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
+                        ui.add_space(6.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Password").desired_width(f32::INFINITY));
                         ui.add_space(14.0);
                         ui.label(egui::RichText::new("TRANSPORT").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
                         ui.add_space(6.0);
@@ -167,7 +174,7 @@ impl eframe::App for RustLanApp {
                             .min_size(egui::vec2(ui.available_width(), 48.0));
                         if ui.add(button).clicked() {
                             if self.status.connected { self.send(EngineCommand::Disconnect); }
-                            else { self.send(EngineCommand::Connect { token: self.token.clone(), mode: self.transport_mode }); }
+                            else { self.send(EngineCommand::Connect { username: self.username.clone(), password: self.password.clone(), mode: self.transport_mode }); }
                         }
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("Path probe and handshake are active; virtual adapter/data forwarding are not implemented yet.").size(11.0).color(egui::Color32::from_rgb(143, 158, 184)));

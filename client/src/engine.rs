@@ -43,7 +43,7 @@ impl Default for ClientStatus {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub enum EngineCommand {
-    Connect { token: String, mode: TransportMode },
+    Connect { username: String, password: String, mode: TransportMode },
     Disconnect,
 }
 
@@ -80,9 +80,9 @@ pub fn start_engine(config: AppConfig) -> (mpsc::Sender<EngineCommand>, mpsc::Re
 async fn run_engine(config: AppConfig, mut commands: mpsc::Receiver<EngineCommand>, events: mpsc::Sender<EngineEvent>) {
     while let Some(command) = commands.recv().await {
         match command {
-            EngineCommand::Connect { token, mode } => {
+            EngineCommand::Connect { username, password, mode } => {
                 send_status(&events, ClientStatus { message: "Testing relay paths…".into(), ..Default::default() }).await;
-                match probe_all(&config, &token, mode, &events).await {
+                match probe_all(&config, &username, &password, mode, &events).await {
                     Ok(result) => {
                         let status = ClientStatus {
                             connected: true,
@@ -97,9 +97,10 @@ async fn run_engine(config: AppConfig, mut commands: mpsc::Receiver<EngineComman
                         {
                             let cfg = config.clone();
                             let ev = events.clone();
-                            let tk = token.clone();
+                            let tk = password.clone();
+                            let un = username.clone();
                             let res = result;
-                            tokio::spawn(async move { run_tunnel(cfg, tk, res, ev).await });
+                            tokio::spawn(async move { run_tunnel(cfg, un, tk, res, ev).await });
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
@@ -118,11 +119,12 @@ async fn send_status(events: &mpsc::Sender<EngineEvent>, status: ClientStatus) {
     let _ = events.send(EngineEvent::Status(status)).await;
 }
 
-async fn probe_all(config: &AppConfig, token: &str, mode: TransportMode, events: &mpsc::Sender<EngineEvent>) -> Result<ProbeResult, String> {
+async fn probe_all(config: &AppConfig, username: &str, password: &str, mode: TransportMode, events: &mpsc::Sender<EngineEvent>) -> Result<ProbeResult, String> {
     let mut tasks = JoinSet::new();
     for candidate in config.transport.candidates.clone() {
-        let token = token.to_owned();
-        tasks.spawn(async move { probe_candidate(candidate, token).await });
+        let username = username.to_owned();
+        let password = password.to_owned();
+        tasks.spawn(async move { probe_candidate(candidate, username, password).await });
     }
     let mut qualities = Vec::new();
     let mut responses = Vec::new();
@@ -141,7 +143,7 @@ async fn probe_all(config: &AppConfig, token: &str, mode: TransportMode, events:
     responses.into_iter().find(|result| result.candidate_id == candidate.id() && result.quality == quality).ok_or_else(|| "Selected relay path disappeared".into())
 }
 
-async fn probe_candidate(candidate: TransportCandidate, token: String) -> Result<ProbeResult, String> {
+async fn probe_candidate(candidate: TransportCandidate, username: String, password: String) -> Result<ProbeResult, String> {
     let id = candidate.id().to_owned();
     let kind = match &candidate {
         TransportCandidate::Udp { .. } => TransportKind::Udp,
@@ -153,18 +155,18 @@ async fn probe_candidate(candidate: TransportCandidate, token: String) -> Result
     let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
     let response = match kind {
-        TransportKind::Udp => probe_udp(socket_addr, &token, nonce).await,
-        TransportKind::Tcp => probe_tcp(socket_addr, &token, nonce).await,
-        TransportKind::Tls => probe_tls(socket_addr, candidate_server_name(&candidate), &token, nonce).await,
+        TransportKind::Udp => probe_udp(socket_addr, &username, &password, nonce).await,
+        TransportKind::Tcp => probe_tcp(socket_addr, &username, &password, nonce).await,
+        TransportKind::Tls => probe_tls(socket_addr, candidate_server_name(&candidate), &username, &password, nonce).await,
     }.map_err(|e| format!("{id}: {e}"))?;
     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
     Ok(ProbeResult { candidate_id: id, kind, quality: PathQuality { rtt_ms: elapsed, loss_ratio: 0.0, reachable: true }, response })
 }
 
-async fn probe_udp(address: SocketAddr, token: &str, _nonce: u64) -> Result<HandshakeResponse, String> {
+async fn probe_udp(address: SocketAddr, username: &str, password: &str, _nonce: u64) -> Result<HandshakeResponse, String> {
     let bind = if address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
     let socket = UdpSocket::bind(bind).await.map_err(|e| e.to_string())?;
-    let request = HandshakeRequest { username: "user".into(), password: token.into(), requested_ip: None, client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Udp] };
+    let request = HandshakeRequest { username: username.into(), password: password.into(), requested_ip: None, client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Udp] };
     let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     let packet = Packet::new(MessageType::HandshakeRequest, body).encode().map_err(|e| e.to_string())?;
     socket.send_to(&packet, address).await.map_err(|e| e.to_string())?;
@@ -175,10 +177,10 @@ async fn probe_udp(address: SocketAddr, token: &str, _nonce: u64) -> Result<Hand
     serde_json::from_slice(&packet.body).map_err(|e| e.to_string())
 }
 
-async fn probe_tcp(address: SocketAddr, token: &str, _nonce: u64) -> Result<HandshakeResponse, String> {
+async fn probe_tcp(address: SocketAddr, username: &str, password: &str, _nonce: u64) -> Result<HandshakeResponse, String> {
     let mut stream = timeout(Duration::from_secs(2), TcpStream::connect(address)).await.map_err(|_| "connect timeout".to_string())?.map_err(|e| e.to_string())?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
-    let request = HandshakeRequest { username: "user".into(), password: token.into(), requested_ip: None, client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tcp] };
+    let request = HandshakeRequest { username: username.into(), password: password.into(), requested_ip: None, client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tcp] };
     let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     let frame = Packet::new(MessageType::HandshakeRequest, body).encode_stream_frame().map_err(|e| e.to_string())?;
     stream.write_all(&frame).await.map_err(|e| e.to_string())?;
@@ -198,7 +200,7 @@ async fn read_packet(stream: &mut TcpStream) -> Result<Packet, String> {
 }
 
 
-async fn probe_tls(address: SocketAddr, server_name: Option<&str>, token: &str, _nonce: u64) -> Result<HandshakeResponse, String> {
+async fn probe_tls(address: SocketAddr, server_name: Option<&str>, username: &str, password: &str, _nonce: u64) -> Result<HandshakeResponse, String> {
     use rustls::pki_types::ServerName;
     use tokio_rustls::TlsConnector;
     let name = server_name.unwrap_or("localhost");
@@ -206,7 +208,7 @@ async fn probe_tls(address: SocketAddr, server_name: Option<&str>, token: &str, 
     let config = rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(std::sync::Arc::new(NoVerifier)).with_no_client_auth();
     let connector = TlsConnector::from(std::sync::Arc::new(config));
     let mut stream = timeout(Duration::from_secs(3), connector.connect(sni, tokio::net::TcpStream::connect(address).await.map_err(|e| e.to_string())?)).await.map_err(|_| "tls connect timeout".to_string())?.map_err(|e| e.to_string())?;
-    let request = HandshakeRequest { username: "user".into(), password: token.into(), requested_ip: None, client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tls] };
+    let request = HandshakeRequest { username: username.into(), password: password.into(), requested_ip: None, client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tls] };
     let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     let frame = Packet::new(MessageType::HandshakeRequest, body).encode_stream_frame().map_err(|e| e.to_string())?;
     stream.write_all(&frame).await.map_err(|e| e.to_string())?;
@@ -258,7 +260,7 @@ fn resolve(address: &str) -> Result<SocketAddr, String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_tunnel(config: AppConfig, token: String, result: ProbeResult, events: mpsc::Sender<EngineEvent>) {
+async fn run_tunnel(config: AppConfig, username: String, token: String, result: ProbeResult, events: mpsc::Sender<EngineEvent>) {
     use tun::Tun;
     use routes::RouteGuard;
     use bytes::Bytes;
@@ -303,7 +305,7 @@ async fn run_tunnel(config: AppConfig, token: String, result: ProbeResult, event
             if let Err(e) = socket.connect(relay_addr).await {
                 let _ = events.send(EngineEvent::Log(e.to_string())).await; return;
             }
-            let req = HandshakeRequest { username: "user".into(), password: token.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Udp] };
+            let req = HandshakeRequest { username: username.clone(), password: token.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Udp] };
             let body = serde_json::to_vec(&req).unwrap();
             let pkt = Packet::new(MessageType::HandshakeRequest, body).encode().unwrap();
             if socket.send(&pkt).await.is_err() { return; }
@@ -346,7 +348,7 @@ async fn run_tunnel(config: AppConfig, token: String, result: ProbeResult, event
                 Ok(Ok(s)) => s, _ => { let _ = events.send(EngineEvent::Log("tcp connect failed".into())).await; return; }
             };
             stream.set_nodelay(true).ok();
-            let req = HandshakeRequest { username: "user".into(), password: token.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tcp] };
+            let req = HandshakeRequest { username: username.clone(), password: token.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tcp] };
             let body = serde_json::to_vec(&req).unwrap();
             let frame = Packet::new(MessageType::HandshakeRequest, body).encode_stream_frame().unwrap();
             if stream.write_all(&frame).await.is_err() { return; }
