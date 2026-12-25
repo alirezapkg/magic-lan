@@ -305,6 +305,7 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             if let Err(e) = socket.connect(relay_addr).await {
                 let _ = events.send(EngineEvent::Log(e.to_string())).await; return;
             }
+            let socket = std::sync::Arc::new(socket);
             let req = HandshakeRequest { username: username.clone(), password: token.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Udp] };
             let body = serde_json::to_vec(&req).unwrap();
             let pkt = Packet::new(MessageType::HandshakeRequest, body).encode().unwrap();
@@ -316,16 +317,22 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let _ = events.send(EngineEvent::Log(format!("UDP handshake response {} bytes", n))).await;
             let _ = Packet::decode(Bytes::copy_from_slice(&buf[..n]));
 
+            // independent keepalive
+            let ks = socket.clone();
+            tokio::spawn(async move {
+                let mut ka = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    ka.tick().await;
+                    if let Ok(p) = Packet::new(MessageType::Ping, Bytes::new()).encode() {
+                        let _ = ks.send(&p).await;
+                    }
+                }
+            });
+
             let mut tbuf = vec![0u8; 4096];
             let mut ubuf = vec![0u8; 4096];
-            let mut ka = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tokio::select! {
-                    _ = ka.tick() => {
-                        if let Ok(p) = Packet::new(MessageType::Ping, Bytes::new()).encode() {
-                            let _ = socket.send(&p).await;
-                        }
-                    }
                     r = tun.read(&mut tbuf) => {
                         match r {
                             Ok(n) if n > 0 => {
