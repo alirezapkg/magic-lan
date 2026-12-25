@@ -129,6 +129,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let Ok(body) = serde_json::to_vec(&reply) else { continue };
                 let Ok(encoded) = Packet::new(MessageType::HandshakeResponse, body).encode() else { continue };
                 if socket.send_to(&encoded, peer).await.is_err() { continue; }
+                let _ = db.record_session(user_id, &ip.to_string(), "udp");
                 if let Ok(mut table) = sessions.lock() {
                     table.insert(session_key(peer), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
                 }
