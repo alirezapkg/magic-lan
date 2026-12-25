@@ -292,9 +292,9 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
     let mut routes = RouteGuard::new();
     if let Err(e) = routes.configure(tun.name(), &assigned.to_string(), prefix, mtu, &subnet) {
         let _ = events.send(EngineEvent::Log(format!("route config failed: {e}"))).await;
-        return;
+    } else {
+        let _ = events.send(EngineEvent::Log(format!("TUN {} configured with {}", tun.name(), assigned))).await;
     }
-    let _ = events.send(EngineEvent::Log(format!("TUN {} configured with {}", tun.name(), assigned))).await;
 
     match result.kind {
         TransportKind::Udp => {
@@ -329,8 +329,9 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                     r = tun.read(&mut tbuf) => {
                         match r {
                             Ok(n) if n > 0 => {
-                                let p = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode().unwrap();
-                                let _ = socket.send(&p).await;
+                                if let Ok(p) = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode() {
+                                    let _ = socket.send(&p).await;
+                                }
                             }
                             _ => break,
                         }
@@ -381,8 +382,9 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                     r = tun.read(&mut tbuf) => {
                         match r {
                             Ok(n) if n > 0 => {
-                                let frame = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode_stream_frame().unwrap();
-                                let _ = writer.write_all(&frame).await;
+                                if let Ok(frame) = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode_stream_frame() {
+                                    let _ = writer.write_all(&frame).await;
+                                }
                             }
                             _ => break,
                         }
@@ -434,8 +436,9 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                     r = tun.read(&mut tbuf) => {
                         match r {
                             Ok(n) if n > 0 => {
-                                let frame = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode_stream_frame().unwrap();
-                                let _ = writer.write_all(&frame).await;
+                                if let Ok(frame) = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode_stream_frame() {
+                                    let _ = writer.write_all(&frame).await;
+                                }
                             }
                             _ => break,
                         }
