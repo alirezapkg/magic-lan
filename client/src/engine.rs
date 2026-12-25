@@ -325,7 +325,6 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let _ = events.send(EngineEvent::Log(format!("UDP handshake response {} bytes", n))).await;
             let _ = Packet::decode(Bytes::copy_from_slice(&buf[..n]));
 
-            // independent keepalive
             let ks = socket.clone();
             tokio::spawn(async move {
                 let mut ka = tokio::time::interval(Duration::from_secs(5));
@@ -339,8 +338,12 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
 
             let mut tbuf = vec![0u8; 4096];
             let mut ubuf = vec![0u8; 4096];
+            let mut ka = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tokio::select! {
+                    _ = ka.tick() => {
+                        eprintln!("UDP keepalive tick (integrated, no send)");
+                    }
                     r = tun.read(&mut tbuf) => {
                         match r {
                             Ok(n) if n > 0 => {
@@ -365,6 +368,7 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                         }
                     }
                 }
+                tokio::task::yield_now().await;
             }
         }
         TransportKind::Tcp => {
