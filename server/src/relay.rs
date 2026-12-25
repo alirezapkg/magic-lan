@@ -194,7 +194,7 @@ fn url_decode(s: &str) -> String {
     result
 }
 
-async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
+async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions, tls_acceptor: Option<TlsAcceptor>) -> Result<(), RelayError> {
     let listener = TcpListener::bind(&bind).await?;
     eprintln!("TCP relay listening on {bind}");
     loop {
@@ -203,18 +203,27 @@ async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let (stream, peer) = accepted?;
                 let db = db.clone();
                 let sessions = sessions.clone();
+                let tls_acceptor = tls_acceptor.clone();
                 tokio::spawn(async move {
-                    // Read first bytes
-                    let mut peek = [0u8; 4];
+                    let mut peek = [0u8; 1];
                     let n = match tokio::time::timeout(std::time::Duration::from_secs(5), stream.peek(&mut peek)).await {
                         Ok(Ok(n)) => n,
                         _ => 0,
                     };
-                     if n >= 1 && peek[0] == 0x52 {
-                         let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
-                     } else {
-                         let _ = handle_http(stream, peer, db, sessions).await;
-                     }
+                    if n >= 1 && peek[0] == 0x16 {
+                        if let Some(acc) = tls_acceptor {
+                            match acc.accept(stream).await {
+                                Ok(tls) => { let _ = handle_tls(tls, peer, db, subnet, prefix, mtu, max_clients, sessions).await; }
+                                Err(_) => {}
+                            }
+                        } else {
+                            let _ = handle_http(stream, peer, db, sessions).await;
+                        }
+                    } else if n >= 1 && peek[0] == 0x52 {
+                        let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
+                    } else {
+                        let _ = handle_http(stream, peer, db, sessions).await;
+                    }
                 });
             }
         }
@@ -429,30 +438,64 @@ pub async fn run(config: magic_lan_common::AppConfig, db: std::sync::Arc<crate::
     let (subnet, prefix) = parse_subnet(&config.network.subnet)?;
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let mut tasks = JoinSet::new();
-    if !config.server.udp_bind.is_empty() {
-        let bind = config.server.udp_bind.clone();
-        let sessions = sessions.clone();
-        let db = db.clone();
-        let mtu = config.network.mtu;
-        let max = config.server.max_clients;
-        tasks.spawn(async move { run_udp(bind, db, subnet, prefix, mtu, max, sessions).await });
-    }
-    if !config.server.tcp_bind.is_empty() {
-        let bind = config.server.tcp_bind.clone();
-        let sessions = sessions.clone();
-        let db = db.clone();
-        let mtu = config.network.mtu;
-        let max = config.server.max_clients;
-        tasks.spawn(async move { run_tcp(bind, db, subnet, prefix, mtu, max, sessions).await });
-    }
-    if config.security.tls_termination == magic_lan_common::TlsTermination::Application && !config.server.tls_bind.is_empty() {
-        if let (Some(cert), Some(key)) = (config.server.tls_cert_path.clone(), config.server.tls_key_path.clone()) {
-            let bind = config.server.tls_bind.clone();
+
+    if config.server.single_port {
+        let bind = config.server.listen_addr.clone();
+        // UDP on the same port (UDP and TCP ports are independent).
+        {
+            let bind = bind.clone();
             let sessions = sessions.clone();
             let db = db.clone();
             let mtu = config.network.mtu;
             let max = config.server.max_clients;
-            tasks.spawn(async move { run_tls(bind, cert, key, db, subnet, prefix, mtu, max, sessions).await });
+            tasks.spawn(async move { run_udp(bind, db, subnet, prefix, mtu, max, sessions).await });
+        }
+        // TLS acceptor for unified TCP port (if configured).
+        let tls_acceptor = if config.security.tls_termination == magic_lan_common::TlsTermination::Application {
+            if let (Some(cert), Some(key)) = (config.server.tls_cert_path.clone(), config.server.tls_key_path.clone()) {
+                let cert_data = std::fs::read(&cert).map_err(|e| e.to_string())?;
+                let key_data = std::fs::read(&key).map_err(|e| e.to_string())?;
+                let certs: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_data.as_slice()).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+                let key = rustls_pemfile::private_key(&mut key_data.as_slice()).map_err(|e| e.to_string())?.ok_or("missing key".to_string())?;
+                let cfg = RustlsServerConfig::builder().with_no_client_auth().with_single_cert(certs, key).map_err(|e| e.to_string())?;
+                Some(TlsAcceptor::from(std::sync::Arc::new(cfg)))
+            } else { None }
+        } else { None };
+        {
+            let bind = bind.clone();
+            let sessions = sessions.clone();
+            let db = db.clone();
+            let mtu = config.network.mtu;
+            let max = config.server.max_clients;
+            let acc = tls_acceptor;
+            tasks.spawn(async move { run_tcp(bind, db, subnet, prefix, mtu, max, sessions, acc).await });
+        }
+    } else {
+        if !config.server.udp_bind.is_empty() {
+            let bind = config.server.udp_bind.clone();
+            let sessions = sessions.clone();
+            let db = db.clone();
+            let mtu = config.network.mtu;
+            let max = config.server.max_clients;
+            tasks.spawn(async move { run_udp(bind, db, subnet, prefix, mtu, max, sessions).await });
+        }
+        if !config.server.tcp_bind.is_empty() {
+            let bind = config.server.tcp_bind.clone();
+            let sessions = sessions.clone();
+            let db = db.clone();
+            let mtu = config.network.mtu;
+            let max = config.server.max_clients;
+            tasks.spawn(async move { run_tcp(bind, db, subnet, prefix, mtu, max, sessions, None).await });
+        }
+        if config.security.tls_termination == magic_lan_common::TlsTermination::Application && !config.server.tls_bind.is_empty() {
+            if let (Some(cert), Some(key)) = (config.server.tls_cert_path.clone(), config.server.tls_key_path.clone()) {
+                let bind = config.server.tls_bind.clone();
+                let sessions = sessions.clone();
+                let db = db.clone();
+                let mtu = config.network.mtu;
+                let max = config.server.max_clients;
+                tasks.spawn(async move { run_tls(bind, cert, key, db, subnet, prefix, mtu, max, sessions).await });
+            }
         }
     }
     if tasks.is_empty() { return Err("no UDP or TCP listeners are enabled".into()); }
