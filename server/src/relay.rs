@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use magic_lan_common::{MessageType, Packet, TransportKind, MAX_FRAME_LEN};
+use magic_lan_common::{MessageType, Packet, ProtocolError, TransportKind, MAX_FRAME_LEN};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -106,7 +106,16 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
         let (length, peer) = socket.recv_from(&mut buffer).await?;
         if length < 4 || length > MAX_UDP_PACKET { continue; }
         let raw = Bytes::copy_from_slice(&buffer[..length]);
-        let Ok(packet) = Packet::decode(raw) else { continue };
+        let packet = match Packet::decode(raw) {
+            Ok(p) => p,
+            Err(ProtocolError::UnsupportedVersion(v)) => {
+                if let Ok(encoded) = Packet::new(MessageType::VersionMismatch, vec![v]).encode() {
+                    let _ = socket.send_to(&encoded, peer).await;
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
         match packet.message_type {
             MessageType::HandshakeRequest => {
                 let Ok(handshake) = serde_json::from_slice::<Handshake>(&packet.body) else { continue };
@@ -214,7 +223,14 @@ async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
 
 async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
     stream.set_nodelay(true)?;
-    let first = read_stream_packet(&mut stream).await?;
+    let first = match read_stream_packet(&mut stream).await {
+        Ok(p) => p,
+        Err(RelayError::Protocol(ProtocolError::UnsupportedVersion(v))) => {
+            let _ = write_stream_packet(&mut stream, &Packet::new(MessageType::VersionMismatch, vec![v])).await;
+            return Err(RelayError::InvalidHandshake);
+        }
+        Err(e) => return Err(e),
+    };
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
@@ -334,7 +350,14 @@ async fn handle_tls<S>(mut stream: S, peer: SocketAddr, db: std::sync::Arc<crate
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let first = read_stream_packet_generic(&mut stream).await?;
+    let first = match read_stream_packet_generic(&mut stream).await {
+        Ok(p) => p,
+        Err(RelayError::Protocol(ProtocolError::UnsupportedVersion(v))) => {
+            let _ = write_stream_packet_generic(&mut stream, &Packet::new(MessageType::VersionMismatch, vec![v])).await;
+            return Err(RelayError::InvalidHandshake);
+        }
+        Err(e) => return Err(e),
+    };
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
