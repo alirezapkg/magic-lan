@@ -34,9 +34,12 @@ impl RouteGuard {
 
 impl Drop for RouteGuard {
     fn drop(&mut self) {
-        for cmd in self.cleanup.iter().rev() {
-            let args: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
-            let _ = Command::new("ip").args(&args).status();
-        }
+        let cleanup = std::mem::take(&mut self.cleanup);
+        std::thread::spawn(move || {
+            for cmd in cleanup.iter().rev() {
+                let args: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+                let _ = Command::new("ip").args(&args).status();
+            }
+        });
     }
 }

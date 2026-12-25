@@ -124,7 +124,10 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let _ = allowed;
                 let requested = handshake.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
                 if let Ok(mut t) = sessions.lock() { t.retain(|_, c| c.user_id != user_id); }
-                let Ok(ip) = assigned_ip(peer.ip(), requested, &sessions, max_clients) else { continue };
+                let ip = match assigned_ip(peer.ip(), requested, &sessions, max_clients) {
+                    Ok(ip) => ip,
+                    Err(e) => { eprintln!("UDP assigned_ip failed for {}: {}", handshake.username, e); continue; }
+                };
                 let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Udp };
                 let Ok(body) = serde_json::to_vec(&reply) else { continue };
                 let Ok(encoded) = Packet::new(MessageType::HandshakeResponse, body).encode() else { continue };
@@ -226,10 +229,10 @@ async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                         } else {
                             let _ = handle_http(stream, peer, db, sessions).await;
                         }
-                    } else if n >= 1 && peek[0] == 0x52 {
-                        let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
-                    } else {
+                    } else if n == 0 || (n >= 1 && peek[0].is_ascii_alphabetic()) {
                         let _ = handle_http(stream, peer, db, sessions).await;
+                    } else {
+                        let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
                     }
                 });
             }

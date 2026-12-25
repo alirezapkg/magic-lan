@@ -104,7 +104,14 @@ async fn run_engine(config: AppConfig, mut commands: mpsc::Receiver<EngineComman
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
-                            let _ = events.send(EngineEvent::Log(format!("Selected path {}, but TUN/data forwarding is not yet implemented on this platform", result.candidate_id))).await;
+                            let cid = result.candidate_id.clone();
+                            let cfg = config.clone();
+                            let ev = events.clone();
+                            let tk = password.clone();
+                            let un = username.clone();
+                            let res = result;
+                            tokio::spawn(async move { keepalive_main(cfg, un, tk, res, ev).await });
+                            let _ = events.send(EngineEvent::Log(format!("Selected path {}, but TUN/data forwarding is not yet implemented on this platform; running keepalive", cid))).await;
                         }
                     }
                     Err(error) => send_status(&events, ClientStatus { message: error, ..Default::default() }).await,
@@ -285,7 +292,8 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
     let tun = match Tun::open(mtu) {
         Ok(t) => t,
         Err(e) => {
-            let _ = events.send(EngineEvent::Log(format!("TUN open failed: {e}"))).await;
+            let _ = events.send(EngineEvent::Log(format!("TUN open failed: {e}; running keepalive only"))).await;
+            keepalive_main(config.clone(), username.clone(), token.clone(), result, events.clone()).await;
             return;
         }
     };
@@ -479,4 +487,108 @@ async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R, buf: &m
     if len > buf.len() { return Err("frame too large".into()); }
     if reader.read_exact(&mut buf[..len]).await.is_err() { return Ok(None); }
     Ok(Packet::decode(Bytes::copy_from_slice(&buf[..len])).ok())
+}
+
+async fn keepalive_main(config: AppConfig, username: String, password: String, result: ProbeResult, events: mpsc::Sender<EngineEvent>) {
+    let candidate = config.transport.candidates.iter().find(|c| c.id() == result.candidate_id).cloned();
+    let Some(candidate) = candidate else { return; };
+    let addr_str = candidate_address(&candidate);
+    let Some(relay_addr) = addr_str.to_socket_addrs().ok().and_then(|mut i| i.next()) else { return; };
+    let assigned = result.response.assigned_ip;
+    match result.kind {
+        TransportKind::Udp => keepalive_udp(relay_addr, username, password, assigned, events).await,
+        TransportKind::Tcp => keepalive_tcp(relay_addr, username, password, assigned, events).await,
+        TransportKind::Tls => keepalive_tls(relay_addr, candidate_server_name(&candidate), username, password, assigned, events).await,
+    }
+}
+
+async fn keepalive_udp(relay_addr: SocketAddr, username: String, password: String, assigned: Ipv4Addr, events: mpsc::Sender<EngineEvent>) {
+    let socket = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => s,
+        Err(e) => { let _ = events.send(EngineEvent::Log(format!("keepalive udp bind failed: {e}"))).await; return; }
+    };
+    if let Err(e) = socket.connect(relay_addr).await {
+        let _ = events.send(EngineEvent::Log(format!("keepalive udp connect failed: {e}"))).await; return;
+    }
+    let req = HandshakeRequest { username: username.clone(), password: password.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Udp] };
+    let body = match serde_json::to_vec(&req) { Ok(b) => b, Err(_) => return };
+    let pkt = match Packet::new(MessageType::HandshakeRequest, body).encode() { Ok(p) => p, Err(_) => return };
+    if socket.send(&pkt).await.is_err() { return; }
+    let mut buf = [0u8; 2048];
+    let _ = timeout(Duration::from_secs(3), socket.recv(&mut buf)).await;
+    let socket = std::sync::Arc::new(socket);
+    loop {
+        if let Ok(p) = Packet::new(MessageType::Ping, Bytes::new()).encode() {
+            let _ = socket.send(&p).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn keepalive_tcp(relay_addr: SocketAddr, username: String, password: String, assigned: Ipv4Addr, events: mpsc::Sender<EngineEvent>) {
+    let mut stream = match timeout(Duration::from_secs(3), TcpStream::connect(relay_addr)).await {
+        Ok(Ok(s)) => s, _ => { let _ = events.send(EngineEvent::Log("keepalive tcp connect failed".into())).await; return; }
+    };
+    stream.set_nodelay(true).ok();
+    let req = HandshakeRequest { username: username.clone(), password: password.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tcp] };
+    let body = match serde_json::to_vec(&req) { Ok(b) => b, Err(_) => return };
+    let frame = match Packet::new(MessageType::HandshakeRequest, body).encode_stream_frame() { Ok(f) => f, Err(_) => return };
+    if stream.write_all(&frame).await.is_err() { return; }
+    let mut size = [0u8; 2];
+    if stream.read_exact(&mut size).await.is_err() { return; }
+    let len = usize::from(u16::from_be_bytes(size));
+    let mut buf = vec![0u8; len];
+    if stream.read_exact(&mut buf).await.is_err() { return; }
+    let (mut reader, mut writer) = stream.into_split();
+    tokio::spawn(async move {
+        let mut rbuf = vec![0u8; 4096];
+        loop {
+            let mut sz = [0u8; 2];
+            if reader.read_exact(&mut sz).await.is_err() { break; }
+            let l = usize::from(u16::from_be_bytes(sz));
+            if l > rbuf.len() || reader.read_exact(&mut rbuf[..l]).await.is_err() { break; }
+        }
+    });
+    loop {
+        if let Ok(f) = Packet::new(MessageType::Ping, Bytes::new()).encode_stream_frame() {
+            if writer.write_all(&f).await.is_err() { break; }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn keepalive_tls(relay_addr: SocketAddr, server_name: Option<&str>, username: String, password: String, assigned: Ipv4Addr, events: mpsc::Sender<EngineEvent>) {
+    use rustls::pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+    let name = server_name.unwrap_or("localhost");
+    let sni = match ServerName::try_from(name.to_owned()) { Ok(n) => n, Err(_) => { let _ = events.send(EngineEvent::Log("keepalive tls bad server name".into())).await; return; } };
+    let config = rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(std::sync::Arc::new(NoVerifier)).with_no_client_auth();
+    let connector = TlsConnector::from(std::sync::Arc::new(config));
+    let tcp = match timeout(Duration::from_secs(3), TcpStream::connect(relay_addr)).await { Ok(Ok(s)) => s, _ => { let _ = events.send(EngineEvent::Log("keepalive tls tcp connect failed".into())).await; return; } };
+    let mut stream = match timeout(Duration::from_secs(3), connector.connect(sni, tcp)).await { Ok(Ok(s)) => s, _ => { let _ = events.send(EngineEvent::Log("keepalive tls handshake failed".into())).await; return; } };
+    let req = HandshakeRequest { username: username.clone(), password: password.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tls] };
+    let body = match serde_json::to_vec(&req) { Ok(b) => b, Err(_) => return };
+    let frame = match Packet::new(MessageType::HandshakeRequest, body).encode_stream_frame() { Ok(f) => f, Err(_) => return };
+    if stream.write_all(&frame).await.is_err() { return; }
+    let mut size = [0u8; 2];
+    if stream.read_exact(&mut size).await.is_err() { return; }
+    let len = usize::from(u16::from_be_bytes(size));
+    let mut buf = vec![0u8; len];
+    if stream.read_exact(&mut buf).await.is_err() { return; }
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    tokio::spawn(async move {
+        let mut rbuf = vec![0u8; 4096];
+        loop {
+            let mut sz = [0u8; 2];
+            if reader.read_exact(&mut sz).await.is_err() { break; }
+            let l = usize::from(u16::from_be_bytes(sz));
+            if l > rbuf.len() || reader.read_exact(&mut rbuf[..l]).await.is_err() { break; }
+        }
+    });
+    loop {
+        if let Ok(f) = Packet::new(MessageType::Ping, Bytes::new()).encode_stream_frame() {
+            if writer.write_all(&f).await.is_err() { break; }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }

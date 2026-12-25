@@ -6,6 +6,24 @@ use magic_lan_common::{AppConfig, TransportMode};
 use tokio::sync::mpsc;
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--cli") {
+        let (config, _config_path) = match AppConfig::load_or_create_default() {
+            Ok(value) => value,
+            Err(error) => { eprintln!("Failed to load RustLAN config: {error}"); std::process::exit(2); }
+        };
+        let mut username = "ali".to_string();
+        let mut password = "1234".to_string();
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--username" && i+1 < args.len() { username = args[i+1].clone(); i += 1; }
+            else if args[i] == "--password" && i+1 < args.len() { password = args[i+1].clone(); i += 1; }
+            i += 1;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
+        rt.block_on(run_cli(config, username, password));
+        return Ok(());
+    }
     let (config, config_path) = match AppConfig::load_or_create_default() {
         Ok(value) => value,
         Err(error) => {
@@ -238,4 +256,17 @@ impl RustLanApp {
                 ui.label(egui::RichText::new(caption).size(10.0).color(egui::Color32::from_rgb(128, 144, 168)));
             });
     }
+}
+
+async fn run_cli(config: AppConfig, username: String, password: String) {
+    use engine::{ClientStatus, EngineCommand, EngineEvent};
+    let (cmd_tx, mut event_rx) = engine::start_engine(config.clone());
+    let _ = cmd_tx.send(EngineCommand::Connect { username, password, mode: config.transport.mode }).await;
+    while let Some(ev) = event_rx.recv().await {
+        match ev {
+            EngineEvent::Status(s) => println!("STATUS: {} assigned_ip={:?} rtt={:?}", s.message, s.assigned_ip, s.rtt_ms),
+            EngineEvent::Log(m) => println!("LOG: {}", m),
+        }
+    }
+    println!("ENGINE EXITED");
 }
