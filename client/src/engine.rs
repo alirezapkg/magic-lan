@@ -387,7 +387,51 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             }
         }
         TransportKind::Tls => {
-            let _ = events.send(EngineEvent::Log("TLS tunnel not yet implemented on Linux".into())).await;
+            use rustls::pki_types::ServerName;
+            use tokio_rustls::TlsConnector;
+            let name = candidate_server_name(&candidate).unwrap_or("localhost");
+            let sni = match ServerName::try_from(name.to_owned()) { Ok(n) => n, Err(_) => { let _ = events.send(EngineEvent::Log("bad server name".into())).await; return; } };
+            let config = rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(std::sync::Arc::new(NoVerifier)).with_no_client_auth();
+            let connector = TlsConnector::from(std::sync::Arc::new(config));
+            let tcp = match timeout(Duration::from_secs(3), TcpStream::connect(relay_addr)).await { Ok(Ok(s)) => s, _ => { let _ = events.send(EngineEvent::Log("tls connect failed".into())).await; return; } };
+            let mut stream = match timeout(Duration::from_secs(3), connector.connect(sni, tcp)).await { Ok(Ok(s)) => s, _ => { let _ = events.send(EngineEvent::Log("tls handshake failed".into())).await; return; } };
+            let req = HandshakeRequest { username: username.clone(), password: token.clone(), requested_ip: Some(assigned), client_name: "magic-lan-desktop".into(), transports: vec![TransportKind::Tls] };
+            let body = serde_json::to_vec(&req).unwrap();
+            let frame = Packet::new(MessageType::HandshakeRequest, body).encode_stream_frame().unwrap();
+            if stream.write_all(&frame).await.is_err() { return; }
+            let mut size = [0u8;2];
+            if stream.read_exact(&mut size).await.is_err() { return; }
+            let len = usize::from(u16::from_be_bytes(size));
+            let mut buf = vec![0u8; len];
+            if stream.read_exact(&mut buf).await.is_err() { return; }
+            let _ = Packet::decode(Bytes::from(buf));
+
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let mut tbuf = vec![0u8; 4096];
+            let mut rbuf = vec![0u8; 4096];
+            loop {
+                tokio::select! {
+                    r = tun.read(&mut tbuf) => {
+                        match r {
+                            Ok(n) if n > 0 => {
+                                let frame = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode_stream_frame().unwrap();
+                                let _ = writer.write_all(&frame).await;
+                            }
+                            _ => break,
+                        }
+                    }
+                    r = read_one_frame(&mut reader, &mut rbuf) => {
+                        match r {
+                            Ok(Some(pkt)) if pkt.message_type == MessageType::Data => {
+                                let _ = tun.write(&pkt.body).await;
+                            }
+                            Ok(None) => break,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
         }
     }
     let _ = events.send(EngineEvent::Log("tunnel stopped".into())).await;
