@@ -21,7 +21,7 @@ use tokio_rustls::{TlsAcceptor, rustls::{pki_types::CertificateDer, ServerConfig
 const STREAM_QUEUE: usize = 64;
 const UDP_BUFFER: usize = 2048;
 const MAX_UDP_PACKET: usize = 1500;
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(45);
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Handshake {
