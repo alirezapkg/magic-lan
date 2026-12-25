@@ -333,7 +333,7 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                                     let _ = socket.send(&p).await;
                                 }
                             }
-                            _ => break,
+                            _ => { let _ = events.send(EngineEvent::Log("UDP tun read ended".into())).await; break; }
                         }
                     }
                     r = socket.recv(&mut ubuf) => {
@@ -346,7 +346,7 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                                     }
                                 }
                             }
-                            _ => break,
+                            _ => { let _ = events.send(EngineEvent::Log("UDP socket recv ended".into())).await; break; }
                         }
                     }
                 }
