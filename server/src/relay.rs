@@ -132,6 +132,9 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let _ = db.record_session(user_id, &ip.to_string(), "udp");
                 if let Ok(mut table) = sessions.lock() {
                     table.insert(session_key(peer), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
+                    eprintln!("UDP session inserted for {} ip {} (table size {})", handshake.username, ip, table.len());
+                } else {
+                    eprintln!("UDP sessions lock poisoned");
                 }
             }
             MessageType::Ping => {
