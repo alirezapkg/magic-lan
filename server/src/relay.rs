@@ -123,6 +123,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let (user_id, db_ip, allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => { continue; } };
                 let _ = allowed;
                 let requested = handshake.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
+                if let Ok(mut t) = sessions.lock() { t.retain(|_, c| c.user_id != user_id); }
                 let Ok(ip) = assigned_ip(peer.ip(), requested, &sessions, max_clients) else { continue };
                 let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Udp };
                 let Ok(body) = serde_json::to_vec(&reply) else { continue };
@@ -246,6 +247,7 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
     let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => return Err(RelayError::Authentication) };
     let requested = hello.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
+    if let Ok(mut t) = sessions.lock() { t.retain(|_, c| c.user_id != user_id); }
     let ip = assigned_ip(peer.ip(), requested, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tcp };
     write_stream_packet(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
@@ -374,6 +376,7 @@ where
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
     let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => return Err(RelayError::Authentication) };
     let requested = hello.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
+    if let Ok(mut t) = sessions.lock() { t.retain(|_, c| c.user_id != user_id); }
     let ip = assigned_ip(peer.ip(), requested, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tls };
     write_stream_packet_generic(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
