@@ -120,7 +120,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
             MessageType::HandshakeRequest => {
                 let Ok(handshake) = serde_json::from_slice::<Handshake>(&packet.body) else { continue };
                 let auth = db.authenticate(&handshake.username, &handshake.password).unwrap_or(None);
-                let (user_id, db_ip, allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => { continue; } };
+                let (user_id, db_ip, allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => { eprintln!("UDP auth failed for {}", handshake.username); continue; } };
                 let _ = allowed;
                 let requested = handshake.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
                 if let Ok(mut t) = sessions.lock() { t.retain(|_, c| c.user_id != user_id); }
@@ -245,7 +245,7 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
-    let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => return Err(RelayError::Authentication) };
+    let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => { eprintln!("TCP auth failed for {}", hello.username); return Err(RelayError::Authentication); } };
     let requested = hello.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
     if let Ok(mut t) = sessions.lock() { t.retain(|_, c| c.user_id != user_id); }
     let ip = assigned_ip(peer.ip(), requested, &sessions, max_clients)?;
@@ -374,7 +374,7 @@ where
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
-    let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => return Err(RelayError::Authentication) };
+    let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => { eprintln!("TLS auth failed for {}", hello.username); return Err(RelayError::Authentication); } };
     let requested = hello.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
     if let Ok(mut t) = sessions.lock() { t.retain(|_, c| c.user_id != user_id); }
     let ip = assigned_ip(peer.ip(), requested, &sessions, max_clients)?;
