@@ -138,6 +138,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 if let Ok(mut table) = sessions.lock() {
                     if let Some(client) = table.get_mut(&session_key(peer)) { client.last_seen = Instant::now(); }
                 }
+                eprintln!("UDP ping from {}", peer);
                 if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = socket.send_to(&encoded, peer).await; }
             }
             MessageType::Data => {
