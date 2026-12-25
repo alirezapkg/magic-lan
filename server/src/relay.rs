@@ -120,9 +120,10 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
             MessageType::HandshakeRequest => {
                 let Ok(handshake) = serde_json::from_slice::<Handshake>(&packet.body) else { continue };
                 let auth = db.authenticate(&handshake.username, &handshake.password).unwrap_or(None);
-                let (user_id, allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => { continue; } };
+                let (user_id, db_ip, allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => { continue; } };
                 let _ = allowed;
-                let Ok(ip) = assigned_ip(peer.ip(), handshake.requested_ip, &sessions, max_clients) else { continue };
+                let requested = handshake.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
+                let Ok(ip) = assigned_ip(peer.ip(), requested, &sessions, max_clients) else { continue };
                 let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Udp };
                 let Ok(body) = serde_json::to_vec(&reply) else { continue };
                 let Ok(encoded) = Packet::new(MessageType::HandshakeResponse, body).encode() else { continue };
@@ -243,8 +244,9 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
-    let (user_id, _allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => return Err(RelayError::Authentication) };
-    let ip = assigned_ip(peer.ip(), hello.requested_ip, &sessions, max_clients)?;
+    let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => return Err(RelayError::Authentication) };
+    let requested = hello.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
+    let ip = assigned_ip(peer.ip(), requested, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tcp };
     write_stream_packet(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
 
@@ -370,8 +372,9 @@ where
     if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
     let hello: Handshake = serde_json::from_slice(&first.body)?;
     let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
-    let (user_id, _allowed) = match auth { Some((uid, _, true)) => (uid, true), _ => return Err(RelayError::Authentication) };
-    let ip = assigned_ip(peer.ip(), hello.requested_ip, &sessions, max_clients)?;
+    let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => return Err(RelayError::Authentication) };
+    let requested = hello.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
+    let ip = assigned_ip(peer.ip(), requested, &sessions, max_clients)?;
     let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tls };
     write_stream_packet_generic(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
 
