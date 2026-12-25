@@ -78,7 +78,7 @@ static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 fn next_session_id() -> u64 { NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
 
-fn session_key(ip: IpAddr) -> String { ip.to_string() }
+fn session_key(peer: SocketAddr) -> String { peer.to_string() }
 
 fn assigned_ip(source: IpAddr, requested: Option<Ipv4Addr>, sessions: &Sessions, max_clients: usize) -> Result<Ipv4Addr, RelayError> {
     let mut table = sessions.lock().map_err(|_| RelayError::LockPoisoned)?;
@@ -106,7 +106,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
         let (length, peer) = socket.recv_from(&mut buffer).await?;
         if length < 4 || length > MAX_UDP_PACKET { continue; }
         let raw = Bytes::copy_from_slice(&buffer[..length]);
-        let packet = match Packet::decode(raw) {
+        let packet = match Packet::decode(raw.clone()) {
             Ok(p) => p,
             Err(ProtocolError::UnsupportedVersion(v)) => {
                 if let Ok(encoded) = Packet::new(MessageType::VersionMismatch, vec![v]).encode() {
@@ -129,12 +129,12 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let Ok(encoded) = Packet::new(MessageType::HandshakeResponse, body).encode() else { continue };
                 if socket.send_to(&encoded, peer).await.is_err() { continue; }
                 if let Ok(mut table) = sessions.lock() {
-                    table.insert(session_key(peer.ip()), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
+                    table.insert(session_key(peer), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
                 }
             }
             MessageType::Ping => {
                 if let Ok(mut table) = sessions.lock() {
-                    if let Some(client) = table.get_mut(&session_key(peer.ip())) { client.last_seen = Instant::now(); }
+                    if let Some(client) = table.get_mut(&session_key(peer)) { client.last_seen = Instant::now(); }
                 }
                 if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = socket.send_to(&encoded, peer).await; }
             }
@@ -144,7 +144,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let dst = Ipv4Addr::new(packet.body[16], packet.body[17], packet.body[18], packet.body[19]);
                 let mut targets = Vec::new();
                 if let Ok(mut table) = sessions.lock() {
-                    let Some(sender) = table.get_mut(&session_key(peer.ip())) else { continue };
+                    let Some(sender) = table.get_mut(&session_key(peer)) else { continue };
                     if sender.ip != src { continue; }
                     sender.last_seen = Instant::now();
                     if is_broadcast(dst, subnet, prefix) {
@@ -153,7 +153,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                         targets.push(target);
                     }
                 }
-                for target in targets { let _ = socket.send_to(&packet.body, target).await; }
+                for target in targets { let _ = socket.send_to(&raw, target).await; }
             }
             _ => {}
         }
@@ -251,7 +251,7 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<
     write_stream_packet(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
 
     let (tx, mut rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
-    let key = session_key(peer.ip());
+    let key = session_key(peer);
     let db_session_id = db.record_session(user_id, &ip.to_string(), "tcp").ok();
     if let Ok(mut table) = sessions.lock() {
         table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Tcp, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
@@ -379,7 +379,7 @@ where
     write_stream_packet_generic(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
 
     let (tx, mut rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
-    let key = session_key(peer.ip());
+    let key = session_key(peer);
     let db_session_id = db.record_session(user_id, &ip.to_string(), "tls").ok();
     if let Ok(mut table) = sessions.lock() {
         table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Tls, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
@@ -952,4 +952,84 @@ fn redirect(loc: &str) -> (String, &'static str, String, Option<String>) {
 }
 fn redirect_body(loc: &str) -> String {
     format!(r#"<meta http-equiv="refresh" content="0; url={}">"#, loc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magic_lan_common::{HandshakeRequest, HandshakeResponse, MessageType, Packet};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+
+    fn hash(pw: &str) -> String {
+        use argon2::{Argon2, PasswordHasher};
+        use argon2::password_hash::SaltString;
+        let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+        Argon2::default().hash_password(pw.as_bytes(), &salt).unwrap().to_string()
+    }
+
+    #[test]
+    fn is_broadcast_detects_subnet_broadcast() {
+        let subnet: Ipv4Addr = "192.168.77.0".parse().unwrap();
+        assert!(is_broadcast(Ipv4Addr::new(192,168,77,255), subnet, 24));
+        assert!(is_broadcast(Ipv4Addr::BROADCAST, subnet, 24));
+        assert!(!is_broadcast(Ipv4Addr::new(192,168,77,5), subnet, 24));
+    }
+
+    #[tokio::test]
+    async fn udp_routes_unicast_between_clients() {
+        let db_path = std::env::temp_dir().join(format!("ml-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let db = Arc::new(crate::db::Database::open(db_path.to_str().unwrap()).unwrap());
+        db.create_user("u1", &hash("p"), None).unwrap();
+        db.create_user("u2", &hash("p"), None).unwrap();
+
+        let (subnet, prefix) = parse_subnet("192.168.77.0/24").unwrap();
+        let sessions = Arc::new(Mutex::new(HashMap::new()));
+        let sessions_clone = sessions.clone();
+        let db_clone = db.clone();
+        tokio::spawn(async move {
+            let _ = run_udp("127.0.0.1:19191".into(), db_clone, subnet, prefix, 1400, 128, sessions_clone).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let sock1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let req1 = HandshakeRequest { username: "u1".into(), password: "p".into(), requested_ip: None, client_name: "c1".into(), transports: vec![TransportKind::Udp] };
+        let body = serde_json::to_vec(&req1).unwrap();
+        let pkt = Packet::new(MessageType::HandshakeRequest, body).encode().unwrap();
+        sock1.send_to(&pkt, "127.0.0.1:19191").await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(3), sock1.recv_from(&mut buf)).await.unwrap().unwrap();
+        let resp_pkt = Packet::decode(bytes::Bytes::copy_from_slice(&buf[..n])).unwrap();
+        let hr1: HandshakeResponse = serde_json::from_slice(&resp_pkt.body).unwrap();
+        let ip1 = hr1.assigned_ip;
+
+        let sock2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let req2 = HandshakeRequest { username: "u2".into(), password: "p".into(), requested_ip: None, client_name: "c2".into(), transports: vec![TransportKind::Udp] };
+        let body = serde_json::to_vec(&req2).unwrap();
+        let pkt = Packet::new(MessageType::HandshakeRequest, body).encode().unwrap();
+        sock2.send_to(&pkt, "127.0.0.1:19191").await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(3), sock2.recv_from(&mut buf)).await.unwrap().unwrap();
+        let resp_pkt = Packet::decode(bytes::Bytes::copy_from_slice(&buf[..n])).unwrap();
+        let hr2: HandshakeResponse = serde_json::from_slice(&resp_pkt.body).unwrap();
+        let ip2 = hr2.assigned_ip;
+
+        assert_ne!(ip1, ip2);
+
+        let mut ip_packet = vec![0u8; 20];
+        ip_packet[12..16].copy_from_slice(&ip1.octets());
+        ip_packet[16..20].copy_from_slice(&ip2.octets());
+        let data_pkt = Packet::new(MessageType::Data, bytes::Bytes::from(ip_packet)).encode().unwrap();
+        sock1.send_to(&data_pkt, "127.0.0.1:19191").await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(3), sock2.recv_from(&mut buf)).await.unwrap().unwrap();
+        let got = Packet::decode(bytes::Bytes::copy_from_slice(&buf[..n])).unwrap();
+        assert_eq!(got.message_type, MessageType::Data);
+        assert_eq!(&got.body[16..20], &ip2.octets());
+
+        let _ = std::fs::remove_file(&db_path);
+    }
 }
