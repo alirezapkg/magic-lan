@@ -74,7 +74,7 @@ async fn setup_submit(State(state): State<WebState>, Form(form): Form<SetupForm>
     use argon2::{Argon2, PasswordHasher};
     use argon2::password_hash::SaltString;
     let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-    let hash = Argon2::default().hash_password(form.password.as_bytes(), &salt).unwrap().to_string();
+    let hash = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(256, 1, 1, None).unwrap()).hash_password(form.password.as_bytes(), &salt).unwrap().to_string();
     if state.db.create_admin(&form.username, &hash).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to create admin").into_response();
     }
@@ -160,7 +160,7 @@ async fn create_user(State(state): State<WebState>, Json(req): Json<CreateUserRe
     use argon2::{Argon2, PasswordHasher};
     use argon2::password_hash::SaltString;
     let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-    let hash = Argon2::default().hash_password(req.password.as_bytes(), &salt).unwrap().to_string();
+    let hash = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(256, 1, 1, None).unwrap()).hash_password(req.password.as_bytes(), &salt).unwrap().to_string();
     match state.db.create_user(&req.username, &hash, req.assigned_ip.as_deref()) {
         Ok(()) => Json(serde_json::json!({"ok": true})),
         Err(e) => Json(serde_json::json!({"ok": false, "error": e})),

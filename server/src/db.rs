@@ -74,7 +74,7 @@ impl Database {
         match row {
             Ok((id, hash, ip, allowed)) => {
                 let parsed = PasswordHash::new(&hash).map_err(|e| e.to_string())?;
-                if Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok() {
+                if Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(256, 1, 1, None).unwrap()).verify_password(password.as_bytes(), &parsed).is_ok() {
                     Ok(Some((id, ip, allowed != 0)))
                 } else {
                     Ok(None)
@@ -196,7 +196,7 @@ impl Database {
         match row {
             Ok((id, hash)) => {
                 let parsed = PasswordHash::new(&hash).map_err(|e| e.to_string())?;
-                if Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok() {
+                if Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(256, 1, 1, None).unwrap()).verify_password(password.as_bytes(), &parsed).is_ok() {
                     Ok(Some(id))
                 } else {
                     Ok(None)
