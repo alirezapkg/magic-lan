@@ -325,6 +325,9 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let _ = events.send(EngineEvent::Log(format!("UDP handshake response {} bytes", n))).await;
             let _ = Packet::decode(Bytes::copy_from_slice(&buf[..n]));
 
+            let tun = std::sync::Arc::new(tun);
+
+            // Keepalive task (sends directly)
             let last_rtt = std::sync::Arc::new(AtomicU64::new(0.0f64.to_bits()));
             let ping_send_time = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
             let ks = socket.clone();
@@ -345,43 +348,54 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                 }
             });
 
-            let mut tbuf = vec![0u8; 4096];
-            let mut ubuf = vec![0u8; 4096];
-            let mut ka = tokio::time::interval(Duration::from_secs(5));
-            loop {
-                tokio::select! {
-                    r = tun.read(&mut tbuf) => {
-                        match r {
-                            Ok(n) if n > 0 => {
-                                if let Ok(p) = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode() {
-                                    let _ = socket.send(&p).await;
-                                }
+            // TUN reader task (sends directly)
+            let socket_tun = socket.clone();
+            let events_tun = events.clone();
+            let tun_tun = tun.clone();
+            tokio::spawn(async move {
+                let mut tbuf = vec![0u8; 4096];
+                loop {
+                    match tun_tun.read(&mut tbuf).await {
+                        Ok(n) if n > 0 => {
+                            if let Ok(p) = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode() {
+                                let _ = socket_tun.send(&p).await;
                             }
-                            _ => { let _ = events.send(EngineEvent::Log("UDP tun read ended".into())).await; break; }
                         }
-                    }
-                    r = socket.recv(&mut ubuf) => {
-                        match r {
-                            Ok(n) if n > 0 => {
-                                if let Ok(pkt) = Packet::decode(Bytes::copy_from_slice(&ubuf[..n])) {
-                                    match pkt.message_type {
-                                        MessageType::Data => { let _ = tun.write(&pkt.body).await; }
-                                        MessageType::Pong => {
-                                            if let Some(st) = ping_send_time.lock().unwrap().take() {
-                                                let rtt = st.elapsed().as_secs_f64() * 1000.0;
-                                                last_rtt.store(rtt.to_bits(), Ordering::Relaxed);
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            _ => { let _ = events.send(EngineEvent::Log("UDP socket recv ended".into())).await; break; }
-                        }
+                        _ => { let _ = events_tun.send(EngineEvent::Log("UDP tun read ended".into())).await; break; }
                     }
                 }
-                tokio::task::yield_now().await;
-            }
+            });
+
+            // Receiver task
+            let socket_recv = socket.clone();
+            let tun_recv = tun.clone();
+            let events_recv = events.clone();
+            let ping_send_time_recv = ping_send_time.clone();
+            let last_rtt_recv = last_rtt.clone();
+            tokio::spawn(async move {
+                let mut ubuf = vec![0u8; 4096];
+                loop {
+                    match socket_recv.recv(&mut ubuf).await {
+                        Ok(n) if n > 0 => {
+                            if let Ok(pkt) = Packet::decode(Bytes::copy_from_slice(&ubuf[..n])) {
+                                match pkt.message_type {
+                                    MessageType::Data => { let _ = tun_recv.write(&pkt.body).await; }
+                                    MessageType::Pong => {
+                                        if let Some(st) = ping_send_time_recv.lock().unwrap().take() {
+                                            let rtt = st.elapsed().as_secs_f64() * 1000.0;
+                                            last_rtt_recv.store(rtt.to_bits(), Ordering::Relaxed);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => { let _ = events_recv.send(EngineEvent::Log("UDP socket recv ended".into())).await; break; }
+                    }
+                }
+            });
+
+            loop { tokio::time::sleep(Duration::from_secs(3600)).await; }
         }
         TransportKind::Tcp => {
             let mut stream = match timeout(Duration::from_secs(3), TcpStream::connect(relay_addr)).await {
