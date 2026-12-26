@@ -945,13 +945,24 @@ fn users_html(db: &std::sync::Arc<crate::db::Database>, sessions: &Sessions) -> 
 
 fn metrics_html(db: &std::sync::Arc<crate::db::Database>, user_id: Option<i64>) -> String {
     let users = db.list_users().unwrap_or_default();
-    let metrics = db.list_metrics(user_id, 50).unwrap_or_default();
+    let metrics = db.list_metrics(user_id, 1000).unwrap_or_default();
     let options: String = users.iter().map(|(id, username, _, _)| {
         let sel = if Some(*id) == user_id { "selected" } else { "" };
         format!(r#"<option value="{}" {}>{}</option>"#, id, sel, username)
     }).collect();
-    let rows: String = metrics.into_iter().map(|(id, _uid, username, rtt, loss, recorded_at)| {
-        format!("<tr><td>{}</td><td>{}</td><td>{:.1}</td><td>{:.1}%</td><td>{}</td></tr>", id, username, rtt, loss*100.0, recorded_at)
+    // Aggregate per user: count, latest RTT, avg RTT, last recorded
+    use std::collections::BTreeMap;
+    let mut agg: BTreeMap<String, (usize, f64, f64, String)> = BTreeMap::new();
+    for (_id, _uid, username, rtt, _loss, recorded_at) in metrics.into_iter() {
+        let e = agg.entry(username).or_insert((0, 0.0, 0.0, String::new()));
+        e.0 += 1;
+        e.1 = rtt; // latest (list is newest first)
+        e.2 += rtt;
+        if e.3.is_empty() { e.3 = recorded_at; }
+    }
+    let rows: String = agg.into_iter().map(|(username, (count, latest, sum, last))| {
+        let avg = if count > 0 { sum / count as f64 } else { 0.0 };
+        format!("<tr><td>{}</td><td>{}</td><td>{:.1}</td><td>{:.1}</td><td>{:.1}%</td><td>{}</td></tr>", username, count, latest, avg, 0.0, last)
     }).collect();
     let body = format!(r#"
       <div class="topbar"><div><h1>Metrics</h1><p>RTT and packet loss per user</p></div></div>
@@ -963,7 +974,7 @@ fn metrics_html(db: &std::sync::Arc<crate::db::Database>, user_id: Option<i64>) 
       </div>
       <div class="card">
         <h2>Recent measurements</h2>
-        <table><thead><tr><th>ID</th><th>User</th><th>RTT (ms)</th><th>Loss</th><th>Recorded</th></tr></thead><tbody>{rows}</tbody></table>
+        <table><thead><tr><th>User</th><th>Samples</th><th>Latest RTT (ms)</th><th>Avg RTT (ms)</th><th>Loss</th><th>Last recorded</th></tr></thead><tbody>{rows}</tbody></table>
         {empty}
       </div>
       <div class="card">
