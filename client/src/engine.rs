@@ -341,9 +341,6 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let mut ka = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tokio::select! {
-                    _ = ka.tick() => {
-                        eprintln!("UDP keepalive tick (integrated, no send)");
-                    }
                     r = tun.read(&mut tbuf) => {
                         match r {
                             Ok(n) if n > 0 => {
