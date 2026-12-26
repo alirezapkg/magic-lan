@@ -5,7 +5,9 @@ subnet = "192.168.77.0/24"
 mtu = 1400
 
 [server]
-udp_bind = "0.0.0.0:42000"
+single_port = true
+# udp_bind = "0.0.0.0:42000"
+# tcp_bind = "0.0.0.0:42001"
 tcp_bind = "0.0.0.0:42001"
 tls_bind = ""
 max_clients = 128

@@ -18,8 +18,8 @@ mode = "auto"
 probe_interval_secs = 30
 candidates = [
   { kind = "udp", config = { id = "udp-primary", address = "game.example.net:42000" } },
-  { kind = "tcp", config = { id = "tcp-primary", address = "game.example.net:42001" } },
-  { kind = "tls", config = { id = "tls-primary", address = "game.example.net:443", server_name = "game.example.net" } },
+  { kind = "tcp", config = { id = "tcp-primary", address = "game.example.net:42000" } },
+  { kind = "tls", config = { id = "tls-primary", address = "game.example.net:42000", server_name = "game.example.net" } },
 ]
 
 [security]
