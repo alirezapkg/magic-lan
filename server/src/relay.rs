@@ -154,7 +154,6 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                         let _ = db.record_metric(sid, rtt, 0.0);
                     }
             }
-                eprintln!("UDP ping from {}", peer);
                 if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = socket.send_to(&encoded, peer).await; }
             }
             MessageType::Data => {
