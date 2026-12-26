@@ -146,15 +146,14 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let rtt = if packet.body.len() >= 8 {
                     f64::from_le_bytes(packet.body[..8].try_into().unwrap_or([0u8;8]))
                 } else { 0.0 };
-                if let Ok(mut table) = sessions.lock() {
+                let sid = if let Ok(mut table) = sessions.lock() {
                     if let Some(client) = table.get_mut(&session_key(peer)) {
                         client.last_seen = Instant::now();
-                        let sid = client.db_session_id;
-                        drop(table);
-                        let _ = db.record_metric(sid, rtt, 0.0);
-                    }
-            }
+                        Some(client.db_session_id)
+                    } else { None }
+                } else { None };
                 if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = socket.send_to(&encoded, peer).await; }
+                if let Some(sid) = sid { let _ = db.record_metric(sid, rtt, 0.0); }
             }
             MessageType::Data => {
                 if packet.body.len() < 20 || packet.body.len() > usize::from(mtu) { continue; }
@@ -292,8 +291,8 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<
                 let sid = if let Ok(mut table) = sessions.lock() {
                     if let Some(c) = table.get_mut(&key) { c.last_seen = Instant::now(); Some(c.db_session_id) } else { None }
                 } else { None };
-                if let Some(sid) = sid { let _ = db.record_metric(sid, rtt, 0.0); }
                 if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = tx.send(encoded).await; }
+                if let Some(sid) = sid { let _ = db.record_metric(sid, rtt, 0.0); }
             }
             MessageType::Data => {
                 if packet.body.len() < 20 || packet.body.len() > usize::from(mtu) { continue; }
@@ -427,8 +426,8 @@ where
                 let sid = if let Ok(mut table) = sessions.lock() {
                     if let Some(c) = table.get_mut(&key) { c.last_seen = Instant::now(); Some(c.db_session_id) } else { None }
                 } else { None };
-                if let Some(sid) = sid { let _ = db.record_metric(sid, rtt, 0.0); }
                 if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = tx.send(encoded).await; }
+                if let Some(sid) = sid { let _ = db.record_metric(sid, rtt, 0.0); }
             }
             MessageType::Data => {
                 if packet.body.len() < 20 || packet.body.len() > usize::from(mtu) { continue; }
