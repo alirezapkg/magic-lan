@@ -44,6 +44,7 @@ struct ClientSession {
     ip: Ipv4Addr,
     id: u64,
     user_id: i64,
+    db_session_id: i64,
     _transport: TransportKind,
     stream_tx: Option<mpsc::Sender<Bytes>>,
     udp_addr: Option<SocketAddr>,
@@ -132,17 +133,26 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let Ok(body) = serde_json::to_vec(&reply) else { continue };
                 let Ok(encoded) = Packet::new(MessageType::HandshakeResponse, body).encode() else { continue };
                 if socket.send_to(&encoded, peer).await.is_err() { continue; }
-                let _ = db.record_session(user_id, &ip.to_string(), "udp");
+                let db_session_id = db.record_session(user_id, &ip.to_string(), "udp").unwrap_or(0);
+                let _ = db_session_id;
                 if let Ok(mut table) = sessions.lock() {
-                    table.insert(session_key(peer), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
+                    table.insert(session_key(peer), ClientSession { ip, id: next_session_id(), user_id, db_session_id, _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
                     eprintln!("UDP session inserted for {} ip {} (table size {})", handshake.username, ip, table.len());
                 } else {
                     eprintln!("UDP sessions lock poisoned");
                 }
             }
             MessageType::Ping => {
+                let rtt = if packet.body.len() >= 8 {
+                    f64::from_le_bytes(packet.body[..8].try_into().unwrap_or([0u8;8]))
+                } else { 0.0 };
                 if let Ok(mut table) = sessions.lock() {
-                    if let Some(client) = table.get_mut(&session_key(peer)) { client.last_seen = Instant::now(); }
+                    if let Some(client) = table.get_mut(&session_key(peer)) {
+                        client.last_seen = Instant::now();
+                        let sid = client.db_session_id;
+                        drop(table);
+                        let _ = db.record_metric(sid, rtt, 0.0);
+                    }
                 }
                 eprintln!("UDP ping from {}", peer);
                 if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = socket.send_to(&encoded, peer).await; }
@@ -264,7 +274,7 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<
     let key = session_key(peer);
     let db_session_id = db.record_session(user_id, &ip.to_string(), "tcp").ok();
     if let Ok(mut table) = sessions.lock() {
-        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Tcp, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
+        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, db_session_id: db_session_id.unwrap_or(0), _transport: TransportKind::Tcp, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
     }
     let (mut reader, mut writer) = stream.into_split();
     let mut tasks = JoinSet::new();
@@ -277,7 +287,13 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<
         let packet = match read_stream_packet_from(&mut reader).await { Ok(p) => p, Err(_) => break };
         match packet.message_type {
             MessageType::Ping => {
-                if let Ok(mut table) = sessions.lock() { if let Some(c) = table.get_mut(&key) { c.last_seen = Instant::now(); } }
+                let rtt = if packet.body.len() >= 8 {
+                    f64::from_le_bytes(packet.body[..8].try_into().unwrap_or([0u8;8]))
+                } else { 0.0 };
+                let sid = if let Ok(mut table) = sessions.lock() {
+                    if let Some(c) = table.get_mut(&key) { c.last_seen = Instant::now(); Some(c.db_session_id) } else { None }
+                } else { None };
+                if let Some(sid) = sid { let _ = db.record_metric(sid, rtt, 0.0); }
                 if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = tx.send(encoded).await; }
             }
             MessageType::Data => {
@@ -393,7 +409,7 @@ where
     let key = session_key(peer);
     let db_session_id = db.record_session(user_id, &ip.to_string(), "tls").ok();
     if let Ok(mut table) = sessions.lock() {
-        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, _transport: TransportKind::Tls, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
+        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, db_session_id: db_session_id.unwrap_or(0), _transport: TransportKind::Tls, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
     }
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut tasks = JoinSet::new();
@@ -406,7 +422,13 @@ where
         let packet = match read_stream_packet_generic(&mut reader).await { Ok(p) => p, Err(_) => break };
         match packet.message_type {
             MessageType::Ping => {
-                if let Ok(mut table) = sessions.lock() { if let Some(c) = table.get_mut(&key) { c.last_seen = Instant::now(); } }
+                let rtt = if packet.body.len() >= 8 {
+                    f64::from_le_bytes(packet.body[..8].try_into().unwrap_or([0u8;8]))
+                } else { 0.0 };
+                let sid = if let Ok(mut table) = sessions.lock() {
+                    if let Some(c) = table.get_mut(&key) { c.last_seen = Instant::now(); Some(c.db_session_id) } else { None }
+                } else { None };
+                if let Some(sid) = sid { let _ = db.record_metric(sid, rtt, 0.0); }
                 if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = tx.send(encoded).await; }
             }
             MessageType::Data => {

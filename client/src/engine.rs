@@ -325,12 +325,21 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let _ = events.send(EngineEvent::Log(format!("UDP handshake response {} bytes", n))).await;
             let _ = Packet::decode(Bytes::copy_from_slice(&buf[..n]));
 
+            let last_rtt = std::sync::Arc::new(AtomicU64::new(0.0f64.to_bits()));
+            let ping_send_time = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
             let ks = socket.clone();
+            let last_rtt_ka = last_rtt.clone();
+            let ping_send_time_ka = ping_send_time.clone();
             tokio::spawn(async move {
                 let mut ka = tokio::time::interval(Duration::from_secs(5));
                 loop {
                     ka.tick().await;
-                    if let Ok(p) = Packet::new(MessageType::Ping, Bytes::new()).encode() {
+                    let rtt = f64::from_bits(last_rtt_ka.load(Ordering::Relaxed));
+                    let mut body = Vec::with_capacity(16);
+                    body.extend_from_slice(&rtt.to_le_bytes());
+                    body.extend_from_slice(&0.0f64.to_le_bytes());
+                    if let Ok(p) = Packet::new(MessageType::Ping, Bytes::from(body)).encode() {
+                        *ping_send_time_ka.lock().unwrap() = Some(Instant::now());
                         let _ = ks.send(&p).await;
                     }
                 }
@@ -357,6 +366,12 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                                 if let Ok(pkt) = Packet::decode(Bytes::copy_from_slice(&ubuf[..n])) {
                                     match pkt.message_type {
                                         MessageType::Data => { let _ = tun.write(&pkt.body).await; }
+                                        MessageType::Pong => {
+                                            if let Some(st) = ping_send_time.lock().unwrap().take() {
+                                                let rtt = st.elapsed().as_secs_f64() * 1000.0;
+                                                last_rtt.store(rtt.to_bits(), Ordering::Relaxed);
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -385,13 +400,22 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let _ = Packet::decode(Bytes::from(buf));
 
             let (mut reader, mut writer) = stream.into_split();
+
+            let last_rtt = std::sync::Arc::new(AtomicU64::new(0.0f64.to_bits()));
+            let ping_send_time = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+
             let mut tbuf = vec![0u8; 4096];
             let mut rbuf = vec![0u8; 4096];
             let mut ka = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tokio::select! {
                     _ = ka.tick() => {
-                        if let Ok(frame) = Packet::new(MessageType::Ping, Bytes::new()).encode_stream_frame() {
+                        let rtt = f64::from_bits(last_rtt.load(Ordering::Relaxed));
+                        let mut body = Vec::with_capacity(16);
+                        body.extend_from_slice(&rtt.to_le_bytes());
+                        body.extend_from_slice(&0.0f64.to_le_bytes());
+                        if let Ok(frame) = Packet::new(MessageType::Ping, Bytes::from(body)).encode_stream_frame() {
+                            *ping_send_time.lock().unwrap() = Some(Instant::now());
                             let _ = writer.write_all(&frame).await;
                         }
                     }
@@ -409,6 +433,12 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                         match r {
                             Ok(Some(pkt)) if pkt.message_type == MessageType::Data => {
                                 let _ = tun.write(&pkt.body).await;
+                            }
+                            Ok(Some(pkt)) if pkt.message_type == MessageType::Pong => {
+                                if let Some(st) = ping_send_time.lock().unwrap().take() {
+                                    let rtt = st.elapsed().as_secs_f64() * 1000.0;
+                                    last_rtt.store(rtt.to_bits(), Ordering::Relaxed);
+                                }
                             }
                             Ok(None) => break,
                             Ok(_) => {}
@@ -439,13 +469,22 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let _ = Packet::decode(Bytes::from(buf));
 
             let (mut reader, mut writer) = tokio::io::split(stream);
+
+            let last_rtt = std::sync::Arc::new(AtomicU64::new(0.0f64.to_bits()));
+            let ping_send_time = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+
             let mut tbuf = vec![0u8; 4096];
             let mut rbuf = vec![0u8; 4096];
             let mut ka = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tokio::select! {
                     _ = ka.tick() => {
-                        if let Ok(frame) = Packet::new(MessageType::Ping, Bytes::new()).encode_stream_frame() {
+                        let rtt = f64::from_bits(last_rtt.load(Ordering::Relaxed));
+                        let mut body = Vec::with_capacity(16);
+                        body.extend_from_slice(&rtt.to_le_bytes());
+                        body.extend_from_slice(&0.0f64.to_le_bytes());
+                        if let Ok(frame) = Packet::new(MessageType::Ping, Bytes::from(body)).encode_stream_frame() {
+                            *ping_send_time.lock().unwrap() = Some(Instant::now());
                             let _ = writer.write_all(&frame).await;
                         }
                     }
@@ -463,6 +502,12 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                         match r {
                             Ok(Some(pkt)) if pkt.message_type == MessageType::Data => {
                                 let _ = tun.write(&pkt.body).await;
+                            }
+                            Ok(Some(pkt)) if pkt.message_type == MessageType::Pong => {
+                                if let Some(st) = ping_send_time.lock().unwrap().take() {
+                                    let rtt = st.elapsed().as_secs_f64() * 1000.0;
+                                    last_rtt.store(rtt.to_bits(), Ordering::Relaxed);
+                                }
                             }
                             Ok(None) => break,
                             Ok(_) => {}
