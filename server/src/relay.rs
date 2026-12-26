@@ -611,7 +611,7 @@ async fn route_http(method: &str, path: &str, query: &str, request: &str, authed
         use argon2::{Argon2, PasswordHasher};
         use argon2::password_hash::SaltString;
         let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-        let hash = Argon2::default().hash_password(password.as_bytes(), &salt).unwrap().to_string();
+        let hash = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(256, 1, 1, None).unwrap()).hash_password(password.as_bytes(), &salt).unwrap().to_string();
         if db.create_admin(&username, &hash).is_err() {
             return (bad(), "text/html; charset=utf-8", simple_page("Setup", "Failed to create admin (maybe already exists)."), None);
         }
@@ -663,7 +663,7 @@ async fn route_http(method: &str, path: &str, query: &str, request: &str, authed
         use argon2::{Argon2, PasswordHasher};
         use argon2::password_hash::SaltString;
         let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-        let hash = Argon2::default().hash_password(password.as_bytes(), &salt).unwrap().to_string();
+        let hash = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(256, 1, 1, None).unwrap()).hash_password(password.as_bytes(), &salt).unwrap().to_string();
         let _ = db.create_user(&username, &hash, assigned_ip.as_deref());
         return redirect("/users");
     }
@@ -679,7 +679,7 @@ async fn route_http(method: &str, path: &str, query: &str, request: &str, authed
             use argon2::{Argon2, PasswordHasher};
             use argon2::password_hash::SaltString;
             let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-            let hash = Argon2::default().hash_password(new_pw.as_bytes(), &salt).unwrap().to_string();
+            let hash = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(256, 1, 1, None).unwrap()).hash_password(new_pw.as_bytes(), &salt).unwrap().to_string();
             let _ = db.set_user_password(id, &hash);
         }
         return redirect("/users");
@@ -1008,7 +1008,7 @@ mod tests {
         use argon2::{Argon2, PasswordHasher};
         use argon2::password_hash::SaltString;
         let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-        Argon2::default().hash_password(pw.as_bytes(), &salt).unwrap().to_string()
+        Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(256, 1, 1, None).unwrap()).hash_password(pw.as_bytes(), &salt).unwrap().to_string()
     }
 
     #[test]
