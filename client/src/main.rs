@@ -49,6 +49,14 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Profile {
+    name: String,
+    server_address: String,
+    username: String,
+    password: String,
+}
+
 struct RustLanApp {
     config: AppConfig,
     config_path: std::path::PathBuf,
@@ -56,6 +64,11 @@ struct RustLanApp {
     username: String,
     password: String,
     transport_mode: TransportMode,
+    profiles: Vec<Profile>,
+    profiles_path: std::path::PathBuf,
+    selected_profile: usize,
+    loaded_profile: usize,
+    profile_name: String,
     status: ClientStatus,
     command_tx: mpsc::Sender<EngineCommand>,
     event_rx: mpsc::Receiver<EngineEvent>,
@@ -79,23 +92,35 @@ impl RustLanApp {
         visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 41, 62);
         visuals.selection.bg_fill = egui::Color32::from_rgb(58, 105, 205);
         cc.egui_ctx.set_visuals(visuals);
-        let server_address = config.transport.candidates.first().map(|candidate| match candidate {
-            magic_lan_common::TransportCandidate::Udp { address, .. } => address.clone(),
-        }).unwrap_or_default();
-        let username = "user".to_string();
-        let password = config.security.token.clone().unwrap_or_default();
+        let profiles_path = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("profiles.json"))).unwrap_or_else(|| std::path::PathBuf::from("profiles.json"));
+        let mut profiles: Vec<Profile> = std::fs::read_to_string(&profiles_path).ok()
+            .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if profiles.is_empty() {
+            let server_address = config.transport.candidates.first().map(|candidate| match candidate {
+                magic_lan_common::TransportCandidate::Udp { address, .. } => address.clone(),
+            }).unwrap_or_default();
+            let username = "user".to_string();
+            let password = config.security.token.clone().unwrap_or_default();
+            profiles.push(Profile { name: "Default".into(), server_address: server_address.clone(), username: username.clone(), password: password.clone() });
+        }
+        let first = profiles[0].clone();
         Self {
             transport_mode: config.transport.mode,
             config,
             config_path,
-            username,
-            password,
-            server_address,
+            username: first.username,
+            password: first.password,
+            server_address: first.server_address,
             status: ClientStatus::default(),
             command_tx,
             event_rx,
             runtime,
-            logs: vec!["Ready — set a relay token and connect to test paths.".into()],
+            logs: vec!["Ready — select or create a profile.".into()],
+            profiles,
+            profiles_path,
+            selected_profile: 0,
+            loaded_profile: 0,
+            profile_name: first.name,
         }
     }
 
@@ -117,6 +142,22 @@ impl RustLanApp {
         self.runtime.spawn(async move { let _ = tx.send(command).await; });
     }
 
+
+    fn save_profiles(&self) {
+        if let Ok(text) = serde_json::to_string_pretty(&self.profiles) {
+            let _ = std::fs::write(&self.profiles_path, text);
+        }
+    }
+
+    fn load_selected_profile(&mut self) {
+        if let Some(p) = self.profiles.get(self.selected_profile) {
+            self.profile_name = p.name.clone();
+            self.server_address = p.server_address.clone();
+            self.username = p.username.clone();
+            self.password = p.password.clone();
+        }
+    }
+
     fn drain_events(&mut self) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
@@ -134,6 +175,10 @@ impl RustLanApp {
 impl eframe::App for RustLanApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        if self.loaded_profile != self.selected_profile {
+            self.load_selected_profile();
+            self.loaded_profile = self.selected_profile;
+        }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(13, 18, 30)).inner_margin(egui::Margin::same(26)))
@@ -154,7 +199,64 @@ impl eframe::App for RustLanApp {
                 ui.columns(2, |columns| {
                     Self::panel_frame().show(&mut columns[0], |ui| {
                         Self::heading(ui, "Connect to a room", "Enter the relay and room credentials");
-                        ui.add_space(20.0);
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new("PROFILE").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
+                        ui.add_space(6.0);
+                        let profile_names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
+                        let mut selected = self.selected_profile;
+                        egui::ComboBox::from_id_salt("profile")
+                            .selected_text(profile_names.get(selected).cloned().unwrap_or_else(|| "New".into()))
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for (i, name) in profile_names.iter().enumerate() {
+                                    ui.selectable_value(&mut selected, i, name);
+                                }
+                            });
+                        if selected != self.selected_profile {
+                            self.selected_profile = selected;
+                        }
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("PROFILE NAME").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
+                        ui.add_space(6.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.profile_name).hint_text("Profile name").desired_width(f32::INFINITY));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Save profile").clicked() {
+                                let name = if self.profile_name.trim().is_empty() { "Profile".to_string() } else { self.profile_name.trim().to_string() };
+                                let prof = Profile {
+                                    name: name.clone(),
+                                    server_address: self.server_address.clone(),
+                                    username: self.username.clone(),
+                                    password: self.password.clone(),
+                                };
+                                if let Some(existing) = self.profiles.iter().position(|p| p.name == name) {
+                                    self.profiles[existing] = prof;
+                                    self.selected_profile = existing;
+                                } else {
+                                    self.profiles.push(prof);
+                                    self.selected_profile = self.profiles.len() - 1;
+                                }
+                                self.loaded_profile = self.selected_profile;
+                                self.save_profiles();
+                            }
+                            if ui.button("Delete profile").clicked() && !self.profiles.is_empty() {
+                                self.profiles.remove(self.selected_profile);
+                                if self.profiles.is_empty() {
+                                    self.selected_profile = 0;
+                                } else if self.selected_profile >= self.profiles.len() {
+                                    self.selected_profile = self.profiles.len() - 1;
+                                }
+                                self.loaded_profile = usize::MAX;
+                                self.save_profiles();
+                            }
+                            if ui.button("New profile").clicked() {
+                                self.profile_name.clear();
+                                self.server_address.clear();
+                                self.username.clear();
+                                self.password.clear();
+                            }
+                        });
+                        ui.add_space(14.0);
                         ui.label(egui::RichText::new("SERVER ADDRESS").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
                         ui.add_space(6.0);
                         ui.add(egui::TextEdit::singleline(&mut self.server_address).hint_text("relay.example.net:42000").desired_width(f32::INFINITY));
