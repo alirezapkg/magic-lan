@@ -86,6 +86,9 @@ impl RustLanApp {
         runtime: std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Self {
         let mut visuals = egui::Visuals::dark();
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        cc.egui_ctx.set_fonts(fonts);
         visuals.panel_fill = egui::Color32::from_rgb(13, 18, 30);
         visuals.window_fill = egui::Color32::from_rgb(19, 26, 42);
         visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(24, 32, 50);
@@ -191,7 +194,7 @@ impl eframe::App for RustLanApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let color = if self.status.connected { egui::Color32::from_rgb(61, 210, 148) } else { egui::Color32::from_rgb(130, 143, 166) };
                         let label = if self.status.connected { "CONNECTED" } else { "NOT CONNECTED" };
-                        ui.colored_label(color, egui::RichText::new(format!("● {label}")).strong().size(12.0));
+                        ui.colored_label(color, egui::RichText::new(format!("{} {label}", egui_phosphor::regular::CIRCLE)).strong().size(12.0));
                     });
                 });
 
@@ -313,7 +316,7 @@ impl eframe::App for RustLanApp {
                     ui.add_space(12.0);
                     egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
                         for log in self.logs.iter().rev().take(8).rev() {
-                            ui.label(egui::RichText::new(format!("•  {log}")).size(11.0).monospace().color(egui::Color32::from_rgb(181, 196, 220)));
+                            ui.label(egui::RichText::new(format!("{}  {log}", egui_phosphor::regular::DOT)).size(11.0).monospace().color(egui::Color32::from_rgb(181, 196, 220)));
                         }
                     });
                 });
