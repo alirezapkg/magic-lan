@@ -166,17 +166,8 @@ impl eframe::App for RustLanApp {
                         ui.label(egui::RichText::new("PASSWORD").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
                         ui.add_space(6.0);
                         ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Password").desired_width(f32::INFINITY));
-                        ui.add_space(14.0);
-                        ui.label(egui::RichText::new("TRANSPORT").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
-                        ui.add_space(6.0);
-                        egui::ComboBox::from_id_salt("transport_mode")
-                            .selected_text("UDP — lowest latency")
-                            .width(ui.available_width())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.transport_mode, TransportMode::Udp, "UDP — lowest latency");
-                            });
                         ui.add_space(22.0);
-                        let action = if self.status.connected { "Disconnect" } else { "Test paths and connect" };
+                        let action = if self.status.connected { "Disconnect" } else { "Connect" };
                         let button = egui::Button::new(egui::RichText::new(action).strong().size(15.0).color(egui::Color32::WHITE))
                             .fill(if self.status.connected { egui::Color32::from_rgb(158, 65, 75) } else { egui::Color32::from_rgb(55, 112, 225) })
                             .min_size(egui::vec2(ui.available_width(), 48.0));

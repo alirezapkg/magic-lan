@@ -9,6 +9,7 @@ use magic_lan_common::{
 };
 use std::{
     net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -77,6 +78,7 @@ pub fn start_engine(config: AppConfig) -> (mpsc::Sender<EngineCommand>, mpsc::Re
 }
 
 async fn run_engine(config: AppConfig, mut commands: mpsc::Receiver<EngineCommand>, events: mpsc::Sender<EngineEvent>) {
+    let mut running: Option<Arc<std::sync::atomic::AtomicBool>> = None;
     while let Some(command) = commands.recv().await {
         match command {
             EngineCommand::Connect { username, password, mode } => {
@@ -99,7 +101,9 @@ async fn run_engine(config: AppConfig, mut commands: mpsc::Receiver<EngineComman
                             let tk = password.clone();
                             let un = username.clone();
                             let res = result;
-                            tokio::spawn(async move { run_tunnel(cfg, un, tk, res, ev).await });
+                            let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                            running = Some(flag.clone());
+                            tokio::spawn(async move { run_tunnel(cfg, un, tk, res, ev, flag).await });
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
@@ -109,14 +113,19 @@ async fn run_engine(config: AppConfig, mut commands: mpsc::Receiver<EngineComman
                             let tk = password.clone();
                             let un = username.clone();
                             let res = result;
-                            tokio::spawn(async move { keepalive_main(cfg, un, tk, res, ev).await });
+                            let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                            running = Some(flag.clone());
+                            tokio::spawn(async move { keepalive_main(cfg, un, tk, res, ev, flag).await });
                             let _ = events.send(EngineEvent::Log(format!("Selected path {}, but TUN/data forwarding is not yet implemented on this platform; running keepalive", cid))).await;
                         }
                     }
                     Err(error) => send_status(&events, ClientStatus { message: error, ..Default::default() }).await,
                 }
             }
-            EngineCommand::Disconnect => send_status(&events, ClientStatus { message: "Disconnected".into(), ..Default::default() }).await,
+            EngineCommand::Disconnect => {
+                if let Some(flag) = running.take() { flag.store(false, std::sync::atomic::Ordering::Relaxed); }
+                send_status(&events, ClientStatus { message: "Disconnected".into(), ..Default::default() }).await
+            }
         }
     }
 }
@@ -186,7 +195,7 @@ fn resolve(address: &str) -> Result<SocketAddr, String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_tunnel(config: AppConfig, username: String, token: String, result: ProbeResult, events: mpsc::Sender<EngineEvent>) {
+async fn run_tunnel(config: AppConfig, username: String, token: String, result: ProbeResult, events: mpsc::Sender<EngineEvent>, running: Arc<std::sync::atomic::AtomicBool>) {
     use tun::Tun;
     use routes::RouteGuard;
     use bytes::Bytes;
@@ -212,7 +221,7 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
         Ok(t) => t,
         Err(e) => {
             let _ = events.send(EngineEvent::Log(format!("TUN open failed: {e}; running keepalive only"))).await;
-            keepalive_main(config.clone(), username.clone(), token.clone(), result, events.clone()).await;
+            keepalive_main(config.clone(), username.clone(), token.clone(), result, events.clone(), running.clone()).await;
             return;
         }
     };
@@ -250,9 +259,10 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let ks = socket.clone();
             let last_rtt_ka = last_rtt.clone();
             let ping_send_time_ka = ping_send_time.clone();
+            let running_ka = running.clone();
             tokio::spawn(async move {
                 let mut ka = tokio::time::interval(Duration::from_secs(5));
-                loop {
+                while running_ka.load(std::sync::atomic::Ordering::Relaxed) {
                     ka.tick().await;
                     let rtt = f64::from_bits(last_rtt_ka.load(Ordering::Relaxed));
                     let mut body = Vec::with_capacity(16);
@@ -269,9 +279,10 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let socket_tun = socket.clone();
             let events_tun = events.clone();
             let tun_tun = tun.clone();
+            let running_tun = running.clone();
             tokio::spawn(async move {
                 let mut tbuf = vec![0u8; 4096];
-                loop {
+                while running_tun.load(std::sync::atomic::Ordering::Relaxed) {
                     match tun_tun.read(&mut tbuf).await {
                         Ok(n) if n > 0 => {
                             if let Ok(p) = Packet::new(MessageType::Data, Bytes::copy_from_slice(&tbuf[..n])).encode() {
@@ -289,9 +300,10 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
             let events_recv = events.clone();
             let ping_send_time_recv = ping_send_time.clone();
             let last_rtt_recv = last_rtt.clone();
+            let running_recv = running.clone();
             tokio::spawn(async move {
                 let mut ubuf = vec![0u8; 4096];
-                loop {
+                while running_recv.load(std::sync::atomic::Ordering::Relaxed) {
                     match socket_recv.recv(&mut ubuf).await {
                         Ok(n) if n > 0 => {
                             if let Ok(pkt) = Packet::decode(Bytes::copy_from_slice(&ubuf[..n])) {
@@ -312,19 +324,19 @@ async fn run_tunnel(config: AppConfig, username: String, token: String, result: 
                 }
             });
 
-            loop { tokio::time::sleep(Duration::from_secs(3600)).await; }
+            while running.load(std::sync::atomic::Ordering::Relaxed) { tokio::time::sleep(Duration::from_secs(1)).await; }
 }
 
-async fn keepalive_main(config: AppConfig, username: String, password: String, result: ProbeResult, events: mpsc::Sender<EngineEvent>) {
+async fn keepalive_main(config: AppConfig, username: String, password: String, result: ProbeResult, events: mpsc::Sender<EngineEvent>, running: Arc<std::sync::atomic::AtomicBool>) {
     let candidate = config.transport.candidates.iter().find(|c| c.id() == result.candidate_id).cloned();
     let Some(candidate) = candidate else { return; };
     let addr_str = candidate_address(&candidate);
     let Some(relay_addr) = addr_str.to_socket_addrs().ok().and_then(|mut i| i.next()) else { return; };
     let assigned = result.response.assigned_ip;
-    keepalive_udp(relay_addr, username, password, assigned, events).await;
+    keepalive_udp(relay_addr, username, password, assigned, events, running).await;
 }
 
-async fn keepalive_udp(relay_addr: SocketAddr, username: String, password: String, assigned: Ipv4Addr, events: mpsc::Sender<EngineEvent>) {
+async fn keepalive_udp(relay_addr: SocketAddr, username: String, password: String, assigned: Ipv4Addr, events: mpsc::Sender<EngineEvent>, running: Arc<std::sync::atomic::AtomicBool>) {
     let socket = match UdpSocket::bind("0.0.0.0:0").await {
         Ok(s) => s,
         Err(e) => { let _ = events.send(EngineEvent::Log(format!("keepalive udp bind failed: {e}"))).await; return; }
@@ -339,7 +351,7 @@ async fn keepalive_udp(relay_addr: SocketAddr, username: String, password: Strin
     let mut buf = [0u8; 2048];
     let _ = timeout(Duration::from_secs(3), socket.recv(&mut buf)).await;
     let socket = std::sync::Arc::new(socket);
-    loop {
+    while running.load(std::sync::atomic::Ordering::Relaxed) {
         if let Ok(p) = Packet::new(MessageType::Ping, Bytes::new()).encode() {
             let _ = socket.send(&p).await;
         }
