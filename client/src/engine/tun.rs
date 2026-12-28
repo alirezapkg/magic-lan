@@ -10,7 +10,7 @@ pub struct Tun {
 impl Tun {
     pub fn open(mtu: u16) -> Result<Self, String> {
         let name = format!("mlan{}", std::process::id() % 10000);
-        use std::ffi::CString;
+
         let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR) };
         if fd < 0 {
             return Err(format!("open /dev/net/tun failed: {}", io::Error::last_os_error()));
@@ -31,7 +31,8 @@ impl Tun {
             unsafe { libc::close(fd) };
             return Err(format!("TUNSETIFF failed: {err}"));
         }
-        let fd = unsafe { AsyncFd::new(fd).map_err(|e| e.to_string())? };
+        #[allow(deprecated)]
+let fd = AsyncFd::new(fd).map_err(|e| e.to_string())?;
         let actual = unsafe {
             // read back name
             let mut buf = [0i8; libc::IFNAMSIZ];

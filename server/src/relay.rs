@@ -6,19 +6,15 @@ use std::{
 };
 
 use bytes::Bytes;
-use magic_lan_common::{MessageType, Packet, ProtocolError, TransportKind, MAX_FRAME_LEN};
+use magic_lan_common::{MessageType, Packet, ProtocolError, TransportKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
-    sync::mpsc,
+    net::{TcpListener, UdpSocket},
     task::JoinSet,
-    time::timeout,
 };
-use tokio_rustls::{TlsAcceptor, rustls::{pki_types::CertificateDer, ServerConfig as RustlsServerConfig}};
+// (rustls imports removed)
 
-const STREAM_QUEUE: usize = 64;
 const UDP_BUFFER: usize = 2048;
 const MAX_UDP_PACKET: usize = 1500;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -42,11 +38,9 @@ struct HandshakeReply {
 
 struct ClientSession {
     ip: Ipv4Addr,
-    id: u64,
     user_id: i64,
     db_session_id: i64,
     _transport: TransportKind,
-    stream_tx: Option<mpsc::Sender<Bytes>>,
     udp_addr: Option<SocketAddr>,
     last_seen: Instant,
 }
@@ -63,21 +57,13 @@ enum RelayError {
     Json(#[from] serde_json::Error),
     #[error("invalid handshake or unknown message")]
     InvalidHandshake,
-    #[error("authentication failed")]
-    Authentication,
     #[error("client limit reached")]
     ClientLimit,
     #[error("virtual address pool exhausted")]
     AddressPoolExhausted,
-    #[error("frame length is invalid")]
-    InvalidFrame,
     #[error("session lock poisoned")]
     LockPoisoned,
 }
-
-static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_session_id() -> u64 { NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
 
 fn session_key(peer: SocketAddr) -> String { peer.to_string() }
 
@@ -136,7 +122,7 @@ async fn run_udp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: 
                 let db_session_id = db.record_session(user_id, &ip.to_string(), "udp").unwrap_or(0);
                 let _ = db_session_id;
                 if let Ok(mut table) = sessions.lock() {
-                    table.insert(session_key(peer), ClientSession { ip, id: next_session_id(), user_id, db_session_id, _transport: TransportKind::Udp, stream_tx: None, udp_addr: Some(peer), last_seen: Instant::now() });
+                    table.insert(session_key(peer), ClientSession { ip, user_id, db_session_id, _transport: TransportKind::Udp, udp_addr: Some(peer), last_seen: Instant::now() });
                     eprintln!("UDP session inserted for {} ip {} (table size {})", handshake.username, ip, table.len());
                 } else {
                     eprintln!("UDP sessions lock poisoned");
@@ -212,133 +198,45 @@ fn url_decode(s: &str) -> String {
     result
 }
 
-async fn run_tcp(bind: String, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions, tls_acceptor: Option<TlsAcceptor>) -> Result<(), RelayError> {
+async fn run_http(bind: String, db: std::sync::Arc<crate::db::Database>, sessions: Sessions) -> Result<(), RelayError> {
     let listener = TcpListener::bind(&bind).await?;
-    eprintln!("TCP relay listening on {bind}");
+    eprintln!("HTTP web panel listening on {bind}");
     loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
-                let db = db.clone();
-                let sessions = sessions.clone();
-                let tls_acceptor = tls_acceptor.clone();
-                tokio::spawn(async move {
-                    let mut peek = [0u8; 1];
-                    let n = match tokio::time::timeout(std::time::Duration::from_secs(5), stream.peek(&mut peek)).await {
-                        Ok(Ok(n)) => n,
-                        _ => 0,
-                    };
-                    if n >= 1 && peek[0] == 0x16 {
-                        if let Some(acc) = tls_acceptor {
-                            match acc.accept(stream).await {
-                                Ok(tls) => { let _ = handle_tls(tls, peer, db, subnet, prefix, mtu, max_clients, sessions).await; }
-                                Err(_) => {}
-                            }
-                        } else {
-                            let _ = handle_http(stream, peer, db, sessions).await;
-                        }
-                    } else if n == 0 || (n >= 1 && peek[0].is_ascii_alphabetic()) {
-                        let _ = handle_http(stream, peer, db, sessions).await;
-                    } else {
-                        let _ = handle_tcp(stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
-                    }
-                });
-            }
-        }
+        let (stream, peer) = listener.accept().await?;
+        let db = db.clone();
+        let sessions = sessions.clone();
+        tokio::spawn(async move { handle_http(stream, peer, db, sessions).await; });
     }
 }
 
-async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
-    stream.set_nodelay(true)?;
-    let first = match read_stream_packet(&mut stream).await {
-        Ok(p) => p,
-        Err(RelayError::Protocol(ProtocolError::UnsupportedVersion(v))) => {
-            let _ = write_stream_packet(&mut stream, &Packet::new(MessageType::VersionMismatch, vec![v])).await;
-            return Err(RelayError::InvalidHandshake);
-        }
-        Err(e) => return Err(e),
-    };
-    if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
-    let hello: Handshake = serde_json::from_slice(&first.body)?;
-    let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
-    let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => { eprintln!("TCP auth failed for {}", hello.username); return Err(RelayError::Authentication); } };
-    let requested = hello.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
-    if let Ok(mut t) = sessions.lock() { t.retain(|_, c| c.user_id != user_id); }
-    let ip = assigned_ip(peer.ip(), requested, &sessions, max_clients)?;
-    let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tcp };
-    write_stream_packet(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
-
-    let (tx, mut rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
-    let key = session_key(peer);
-    let db_session_id = db.record_session(user_id, &ip.to_string(), "tcp").ok();
-    if let Ok(mut table) = sessions.lock() {
-        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, db_session_id: db_session_id.unwrap_or(0), _transport: TransportKind::Tcp, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
-    }
-    let (mut reader, mut writer) = stream.into_split();
+pub async fn run(config: magic_lan_common::AppConfig, db: std::sync::Arc<crate::db::Database>) -> Result<(), String> {
+    let (subnet, prefix) = parse_subnet(&config.network.subnet)?;
+    let sessions = Arc::new(Mutex::new(HashMap::new()));
     let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
-        while let Some(data) = rx.recv().await {
-            if write_raw_frame(&mut writer, &data).await.is_err() { break; }
-        }
-    });
-    loop {
-        let packet = match read_stream_packet_from(&mut reader).await { Ok(p) => p, Err(_) => break };
-        match packet.message_type {
-            MessageType::Ping => {
-                let rtt = if packet.body.len() >= 8 {
-                    f64::from_le_bytes(packet.body[..8].try_into().unwrap_or([0u8;8]))
-                } else { 0.0 };
-                let sid = if let Ok(mut table) = sessions.lock() {
-                    if let Some(c) = table.get_mut(&key) { c.last_seen = Instant::now(); Some(c.db_session_id) } else { None }
-                } else { None };
-                if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = tx.send(encoded).await; }
-                if let Some(sid) = sid { let _ = db.record_metric(sid, rtt, 0.0); }
-            }
-            MessageType::Data => {
-                if packet.body.len() < 20 || packet.body.len() > usize::from(mtu) { continue; }
-                let src = Ipv4Addr::new(packet.body[12], packet.body[13], packet.body[14], packet.body[15]);
-                let dst = Ipv4Addr::new(packet.body[16], packet.body[17], packet.body[18], packet.body[19]);
-                let targets = {
-                    let mut table = sessions.lock().map_err(|_| RelayError::LockPoisoned)?;
-                    let Some(sender) = table.get_mut(&key) else { break };
-                    if sender.ip != src { continue; }
-                    sender.last_seen = Instant::now();
-                    let sender_id = sender.id;
-                    table.values().filter(|c| c.id != sender_id && (is_broadcast(dst, subnet, prefix) || c.ip == dst)).filter_map(|c| c.stream_tx.clone()).collect::<Vec<_>>()
-                };
-                for target in targets { let _ = target.try_send(Packet::new(MessageType::Data, packet.body.clone()).encode()?); }
-            }
-            _ => {}
+
+    let bind = config.server.listen_addr.clone();
+    let mtu = config.network.mtu;
+    let max = config.server.max_clients;
+    {
+        let bind = bind.clone();
+        let sessions = sessions.clone();
+        let db = db.clone();
+        tasks.spawn(async move { run_udp(bind, db, subnet, prefix, mtu, max, sessions).await });
+    }
+    {
+        let bind = bind.clone();
+        let sessions = sessions.clone();
+        let db = db.clone();
+        tasks.spawn(async move { run_http(bind, db, sessions).await });
+    }
+    if tasks.is_empty() { return Err("no listeners are enabled".into()); }
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(error) => return Err(error.to_string()),
         }
     }
-    if let Ok(mut table) = sessions.lock() { table.remove(&key); }
-    if let Some(sid) = db_session_id { let _ = db.close_session(sid); }
-    tasks.abort_all();
-    Ok(())
-}
-
-async fn read_stream_packet(stream: &mut TcpStream) -> Result<Packet, RelayError> { read_stream_packet_from(stream).await }
-
-async fn read_stream_packet_from<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Packet, RelayError> {
-    let mut length = [0u8; 2];
-    timeout(Duration::from_secs(30), reader.read_exact(&mut length)).await.map_err(|_| RelayError::InvalidFrame)??;
-    let length = usize::from(u16::from_be_bytes(length));
-    if !(4..=MAX_FRAME_LEN).contains(&length) { return Err(RelayError::InvalidFrame); }
-    let mut bytes = vec![0u8; length];
-    timeout(Duration::from_secs(30), reader.read_exact(&mut bytes)).await.map_err(|_| RelayError::InvalidFrame)??;
-    Ok(Packet::decode(Bytes::from(bytes))?)
-}
-
-async fn write_stream_packet(stream: &mut TcpStream, packet: &Packet) -> Result<(), RelayError> {
-    let frame = packet.encode_stream_frame()?;
-    stream.write_all(&frame).await?;
-    Ok(())
-}
-
-async fn write_raw_frame<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, raw_packet: &Bytes) -> Result<(), RelayError> {
-    if raw_packet.len() > MAX_FRAME_LEN { return Err(RelayError::InvalidFrame); }
-    writer.write_all(&(raw_packet.len() as u16).to_be_bytes()).await?;
-    writer.write_all(raw_packet).await?;
     Ok(())
 }
 
@@ -352,195 +250,6 @@ fn is_broadcast(dst: Ipv4Addr, subnet: Ipv4Addr, prefix: u8) -> bool {
 fn parse_subnet(value: &str) -> Result<(Ipv4Addr, u8), String> {
     let (ip, prefix) = value.split_once('/').ok_or("subnet must include CIDR prefix")?;
     Ok((ip.parse().map_err(|_| "invalid IPv4 subnet")?, prefix.parse().map_err(|_| "invalid subnet prefix")?))
-}
-
-
-async fn run_tls(bind: String, cert_path: std::path::PathBuf, key_path: std::path::PathBuf, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError> {
-    let cert_data = std::fs::read(&cert_path).map_err(|e| RelayError::Io(e))?;
-    let key_data = std::fs::read(&key_path).map_err(|e| RelayError::Io(e))?;
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_data.as_slice()).collect::<Result<_, _>>().map_err(|e| RelayError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
-    let key = rustls_pemfile::private_key(&mut key_data.as_slice()).map_err(|e| RelayError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?.ok_or(RelayError::InvalidHandshake)?;
-    let config = RustlsServerConfig::builder().with_no_client_auth().with_single_cert(certs, key).map_err(|_| RelayError::InvalidHandshake)?;
-    let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
-    let listener = TcpListener::bind(&bind).await?;
-    eprintln!("TLS relay listening on {bind}");
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
-                let acceptor = acceptor.clone();
-                let db = db.clone();
-                let sessions = sessions.clone();
-                tasks.spawn(async move {
-                    let tls_stream = match acceptor.accept(stream).await { Ok(s) => s, Err(_) => return };
-                    let _ = handle_tls(tls_stream, peer, db, subnet, prefix, mtu, max_clients, sessions).await;
-                });
-            }
-        }
-    }
-}
-
-async fn handle_tls<S>(mut stream: S, peer: SocketAddr, db: std::sync::Arc<crate::db::Database>, subnet: Ipv4Addr, prefix: u8, mtu: u16, max_clients: usize, sessions: Sessions) -> Result<(), RelayError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let first = match read_stream_packet_generic(&mut stream).await {
-        Ok(p) => p,
-        Err(RelayError::Protocol(ProtocolError::UnsupportedVersion(v))) => {
-            let _ = write_stream_packet_generic(&mut stream, &Packet::new(MessageType::VersionMismatch, vec![v])).await;
-            return Err(RelayError::InvalidHandshake);
-        }
-        Err(e) => return Err(e),
-    };
-    if first.message_type != MessageType::HandshakeRequest { return Err(RelayError::InvalidHandshake); }
-    let hello: Handshake = serde_json::from_slice(&first.body)?;
-    let auth = db.authenticate(&hello.username, &hello.password).map_err(|_| RelayError::Authentication)?;
-    let (user_id, db_ip, _allowed) = match auth { Some((uid, ip, true)) => (uid, ip, true), _ => { eprintln!("TLS auth failed for {}", hello.username); return Err(RelayError::Authentication); } };
-    let requested = hello.requested_ip.or_else(|| db_ip.and_then(|v| v.parse().ok()));
-    if let Ok(mut t) = sessions.lock() { t.retain(|_, c| c.user_id != user_id); }
-    let ip = assigned_ip(peer.ip(), requested, &sessions, max_clients)?;
-    let reply = HandshakeReply { assigned_ip: ip, subnet_prefix: prefix, mtu, heartbeat_interval_ms: 10_000, selected_transport: TransportKind::Tls };
-    write_stream_packet_generic(&mut stream, &Packet::new(MessageType::HandshakeResponse, serde_json::to_vec(&reply)?)).await?;
-
-    let (tx, mut rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
-    let key = session_key(peer);
-    let db_session_id = db.record_session(user_id, &ip.to_string(), "tls").ok();
-    if let Ok(mut table) = sessions.lock() {
-        table.insert(key.clone(), ClientSession { ip, id: next_session_id(), user_id, db_session_id: db_session_id.unwrap_or(0), _transport: TransportKind::Tls, stream_tx: Some(tx.clone()), udp_addr: None, last_seen: Instant::now() });
-    }
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
-        while let Some(data) = rx.recv().await {
-            if write_raw_frame(&mut writer, &data).await.is_err() { break; }
-        }
-    });
-    loop {
-        let packet = match read_stream_packet_generic(&mut reader).await { Ok(p) => p, Err(_) => break };
-        match packet.message_type {
-            MessageType::Ping => {
-                let rtt = if packet.body.len() >= 8 {
-                    f64::from_le_bytes(packet.body[..8].try_into().unwrap_or([0u8;8]))
-                } else { 0.0 };
-                let sid = if let Ok(mut table) = sessions.lock() {
-                    if let Some(c) = table.get_mut(&key) { c.last_seen = Instant::now(); Some(c.db_session_id) } else { None }
-                } else { None };
-                if let Ok(encoded) = Packet::new(MessageType::Pong, packet.body).encode() { let _ = tx.send(encoded).await; }
-                if let Some(sid) = sid { let _ = db.record_metric(sid, rtt, 0.0); }
-            }
-            MessageType::Data => {
-                if packet.body.len() < 20 || packet.body.len() > usize::from(mtu) { continue; }
-                let src = Ipv4Addr::new(packet.body[12], packet.body[13], packet.body[14], packet.body[15]);
-                let dst = Ipv4Addr::new(packet.body[16], packet.body[17], packet.body[18], packet.body[19]);
-                let targets = {
-                    let mut table = sessions.lock().map_err(|_| RelayError::LockPoisoned)?;
-                    let Some(sender) = table.get_mut(&key) else { break };
-                    if sender.ip != src { continue; }
-                    sender.last_seen = Instant::now();
-                    let sender_id = sender.id;
-                    table.values().filter(|c| c.id != sender_id && (is_broadcast(dst, subnet, prefix) || c.ip == dst)).filter_map(|c| c.stream_tx.clone()).collect::<Vec<_>>()
-                };
-                for target in targets { let _ = target.try_send(Packet::new(MessageType::Data, packet.body.clone()).encode()?); }
-            }
-            _ => {}
-        }
-    }
-    if let Ok(mut table) = sessions.lock() { table.remove(&key); }
-    if let Some(sid) = db_session_id { let _ = db.close_session(sid); }
-    tasks.abort_all();
-    Ok(())
-}
-
-async fn read_stream_packet_generic<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<Packet, RelayError> {
-    let mut length = [0u8; 2];
-    timeout(Duration::from_secs(30), stream.read_exact(&mut length)).await.map_err(|_| RelayError::InvalidFrame)??;
-    let length = usize::from(u16::from_be_bytes(length));
-    if !(4..=MAX_FRAME_LEN).contains(&length) { return Err(RelayError::InvalidFrame); }
-    let mut bytes = vec![0u8; length];
-    timeout(Duration::from_secs(30), stream.read_exact(&mut bytes)).await.map_err(|_| RelayError::InvalidFrame)??;
-    Ok(Packet::decode(Bytes::from(bytes))?)
-}
-
-async fn write_stream_packet_generic<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S, packet: &Packet) -> Result<(), RelayError> {
-    let frame = packet.encode_stream_frame()?;
-    stream.write_all(&frame).await?;
-    Ok(())
-}
-
-pub async fn run(config: magic_lan_common::AppConfig, db: std::sync::Arc<crate::db::Database>) -> Result<(), String> {
-    let (subnet, prefix) = parse_subnet(&config.network.subnet)?;
-    let sessions = Arc::new(Mutex::new(HashMap::new()));
-    let mut tasks = JoinSet::new();
-
-    if config.server.single_port {
-        let bind = config.server.listen_addr.clone();
-        // UDP on the same port (UDP and TCP ports are independent).
-        {
-            let bind = bind.clone();
-            let sessions = sessions.clone();
-            let db = db.clone();
-            let mtu = config.network.mtu;
-            let max = config.server.max_clients;
-            tasks.spawn(async move { run_udp(bind, db, subnet, prefix, mtu, max, sessions).await });
-        }
-        // TLS acceptor for unified TCP port (if configured).
-        let tls_acceptor = if config.security.tls_termination == magic_lan_common::TlsTermination::Application {
-            if let (Some(cert), Some(key)) = (config.server.tls_cert_path.clone(), config.server.tls_key_path.clone()) {
-                let cert_data = std::fs::read(&cert).map_err(|e| e.to_string())?;
-                let key_data = std::fs::read(&key).map_err(|e| e.to_string())?;
-                let certs: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_data.as_slice()).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
-                let key = rustls_pemfile::private_key(&mut key_data.as_slice()).map_err(|e| e.to_string())?.ok_or("missing key".to_string())?;
-                let cfg = RustlsServerConfig::builder().with_no_client_auth().with_single_cert(certs, key).map_err(|e| e.to_string())?;
-                Some(TlsAcceptor::from(std::sync::Arc::new(cfg)))
-            } else { None }
-        } else { None };
-        {
-            let bind = bind.clone();
-            let sessions = sessions.clone();
-            let db = db.clone();
-            let mtu = config.network.mtu;
-            let max = config.server.max_clients;
-            let acc = tls_acceptor;
-            tasks.spawn(async move { run_tcp(bind, db, subnet, prefix, mtu, max, sessions, acc).await });
-        }
-    } else {
-        if !config.server.udp_bind.is_empty() {
-            let bind = config.server.udp_bind.clone();
-            let sessions = sessions.clone();
-            let db = db.clone();
-            let mtu = config.network.mtu;
-            let max = config.server.max_clients;
-            tasks.spawn(async move { run_udp(bind, db, subnet, prefix, mtu, max, sessions).await });
-        }
-        if !config.server.tcp_bind.is_empty() {
-            let bind = config.server.tcp_bind.clone();
-            let sessions = sessions.clone();
-            let db = db.clone();
-            let mtu = config.network.mtu;
-            let max = config.server.max_clients;
-            tasks.spawn(async move { run_tcp(bind, db, subnet, prefix, mtu, max, sessions, None).await });
-        }
-        if config.security.tls_termination == magic_lan_common::TlsTermination::Application && !config.server.tls_bind.is_empty() {
-            if let (Some(cert), Some(key)) = (config.server.tls_cert_path.clone(), config.server.tls_key_path.clone()) {
-                let bind = config.server.tls_bind.clone();
-                let sessions = sessions.clone();
-                let db = db.clone();
-                let mtu = config.network.mtu;
-                let max = config.server.max_clients;
-                tasks.spawn(async move { run_tls(bind, cert, key, db, subnet, prefix, mtu, max, sessions).await });
-            }
-        }
-    }
-    if tasks.is_empty() { return Err("no UDP or TCP listeners are enabled".into()); }
-    while let Some(result) = tasks.join_next().await {
-        match result {
-            Ok(Ok(())) => {},
-            Ok(Err(error)) => return Err(error.to_string()),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Ok(())
 }
 
 async fn handle_http(mut stream: tokio::net::TcpStream, _peer: SocketAddr, db: std::sync::Arc<crate::db::Database>, sessions: Sessions) {
@@ -872,7 +581,7 @@ fn dashboard_html(db: &std::sync::Arc<crate::db::Database>, sessions: &Sessions)
         <div class="stat"><div class="label">Total users</div><div class="value">{total_users}</div><div class="hint">{allowed} allowed</div></div>
         <div class="stat"><div class="label">Online clients</div><div class="value">{online_count}</div><div class="hint">active sessions</div></div>
         <div class="stat"><div class="label">Database</div><div class="value">SQLite</div><div class="hint">magic-lan.db</div></div>
-        <div class="stat"><div class="label">Transport</div><div class="value">UDP/TCP/TLS</div><div class="hint">multi-path</div></div>
+        <div class="stat"><div class="label">Transport</div><div class="value">UDP</div><div class="hint">single port</div></div>
       </div>
       <div class="card"><h2>Online clients</h2><table><thead><tr><th>User</th><th>Virtual IP</th></tr></thead><tbody>{online_rows}</tbody></table></div>
       <div class="card"><h2>Recent sessions</h2><table><thead><tr><th>ID</th><th>User</th><th>IP</th><th>Transport</th><th>Connected</th><th>Status</th></tr></thead><tbody>{recent_rows}</tbody></table></div>
@@ -1000,7 +709,7 @@ fn redirect_body(loc: &str) -> String {
 mod tests {
     use super::*;
     use magic_lan_common::{HandshakeRequest, HandshakeResponse, MessageType, Packet};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::Ipv4Addr;
     use std::sync::Arc;
     use tokio::net::UdpSocket;
 

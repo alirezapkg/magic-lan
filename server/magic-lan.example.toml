@@ -1,18 +1,13 @@
-# RustLAN server configuration
+# MagicLAN server configuration
 
 [network]
 subnet = "192.168.77.0/24"
 mtu = 1400
 
 [server]
-single_port = true
-# udp_bind = "0.0.0.0:42000"
-# tcp_bind = "0.0.0.0:42001"
-tcp_bind = "0.0.0.0:42001"
-tls_bind = ""
+listen_addr = "0.0.0.0:42000"
 max_clients = 128
-tls_cert_path = ""
-tls_key_path = ""
+database_path = "magic-lan.db"
 
 [transport]
 mode = "auto"
@@ -20,6 +15,6 @@ probe_interval_secs = 30
 
 [security]
 require_token = true
-# For production prefer injecting RUSTLAN_TOKEN through the environment.
+# For production prefer injecting MAGICLAN_TOKEN through the environment.
 # token = "long-random-secret"
 tls_termination = "disabled"

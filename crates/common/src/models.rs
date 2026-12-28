@@ -23,6 +23,4 @@ pub struct HandshakeResponse {
 #[serde(rename_all = "snake_case")]
 pub enum TransportKind {
     Udp,
-    Tcp,
-    Tls,
 }

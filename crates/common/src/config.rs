@@ -23,20 +23,9 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// UDP relay socket; empty string disables this listener.
-    pub udp_bind: String,
-    /// Plain TCP relay socket; a TCP/L4 proxy may forward TLS-terminated connections here.
-    pub tcp_bind: String,
-    /// Application TLS listener; only used when tls_termination = "application".
-    pub tls_bind: String,
-    pub max_clients: usize,
-    /// Certificate and private key PEM paths; require application TLS when configured.
-    pub tls_cert_path: Option<PathBuf>,
-    pub tls_key_path: Option<PathBuf>,
-    /// Single address used when single_port is true.
+    /// Single address for UDP relay and HTTP web panel (same port).
     pub listen_addr: String,
-    /// Bind UDP, TCP and TLS on one port (UDP and TCP ports are independent).
-    pub single_port: bool,
+    pub max_clients: usize,
     /// SQLite database path for user management.
     pub database_path: Option<String>,
 }
@@ -61,8 +50,6 @@ pub struct TransportConfig {
 fn default_candidates() -> Vec<TransportCandidate> {
     vec![
         TransportCandidate::Udp { id: "udp-primary".into(), address: "127.0.0.1:42000".into() },
-        TransportCandidate::Tcp { id: "tcp-primary".into(), address: "127.0.0.1:42001".into() },
-        TransportCandidate::Tls { id: "tls-primary".into(), address: "127.0.0.1:443".into(), server_name: Some("localhost".into()) },
     ]
 }
 
@@ -70,9 +57,6 @@ fn default_candidates() -> Vec<TransportCandidate> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TransportCandidate {
     Udp { id: String, address: String },
-    Tcp { id: String, address: String },
-    /// Usually points to a TLS-terminating TCP/L4 proxy such as Caddy with layer4 support.
-    Tls { id: String, address: String, server_name: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -81,8 +65,6 @@ pub enum TransportMode {
     #[default]
     Auto,
     Udp,
-    Tcp,
-    Tls,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,14 +98,8 @@ impl Default for AppConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            udp_bind: "0.0.0.0:42000".into(),
-            tcp_bind: "0.0.0.0:42001".into(),
-            tls_bind: String::new(),
-            max_clients: 128,
-            tls_cert_path: None,
-            tls_key_path: None,
             listen_addr: "0.0.0.0:42000".into(),
-            single_port: false,
+            max_clients: 128,
             database_path: Some("magic-lan.db".into()),
         }
     }
@@ -137,8 +113,6 @@ impl Default for TransportConfig {
             mode: TransportMode::Auto,
             candidates: vec![
                 TransportCandidate::Udp { id: "udp-primary".into(), address: "127.0.0.1:42000".into() },
-                TransportCandidate::Tcp { id: "tcp-primary".into(), address: "127.0.0.1:42001".into() },
-                TransportCandidate::Tls { id: "tls-primary".into(), address: "127.0.0.1:443".into(), server_name: Some("localhost".into()) },
             ],
             probe_interval_secs: 30,
         }
@@ -194,14 +168,7 @@ impl AppConfig {
 
     pub fn write(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
         let path = path.as_ref();
-        let mut validation = self.clone();
-        if validation.security.tls_termination == TlsTermination::Application
-            && validation.server.tls_cert_path.as_ref().is_none_or(|p| p.as_os_str().is_empty())
-            && validation.server.tls_key_path.as_ref().is_none_or(|p| p.as_os_str().is_empty())
-        {
-            // Allow generation of the first config file; the server enforces TLS credentials on startup.
-            validation.security.tls_termination = TlsTermination::Disabled;
-        }
+        let validation = self.clone();
         validation.validate()?;
         let mut text = String::from(
             "# MagicLAN configuration is read from beside the executable.\n\
@@ -222,27 +189,13 @@ impl AppConfig {
         if !(576..=9000).contains(&self.network.mtu) { return Err(ConfigError::InvalidMtu(self.network.mtu)); }
         if self.transport.candidates.is_empty() { return Err(ConfigError::NoTransports); }
         if self.server.max_clients == 0 || self.server.max_clients > 65_534 { return Err(ConfigError::InvalidMaxClients(self.server.max_clients)); }
-        for listener in [&self.server.udp_bind, &self.server.tcp_bind, &self.server.tls_bind] {
-            if !listener.is_empty() && listener.parse::<std::net::SocketAddr>().is_err() {
-                return Err(ConfigError::InvalidEndpoint(listener.clone()));
-            }
-        }
-        if self.server.single_port && self.server.listen_addr.parse::<std::net::SocketAddr>().is_err() {
+        if self.server.listen_addr.parse::<std::net::SocketAddr>().is_err() {
             return Err(ConfigError::InvalidEndpoint(self.server.listen_addr.clone()));
-        }
-        if self.security.tls_termination == TlsTermination::Application
-            && !self.server.tls_bind.is_empty()
-            && (self.server.tls_cert_path.as_ref().is_none_or(|p| p.as_os_str().is_empty()) || self.server.tls_key_path.as_ref().is_none_or(|p| p.as_os_str().is_empty()))
-        {
-            return Err(ConfigError::MissingTlsCredentials);
-        }
-        if self.security.tls_termination == TlsTermination::ReverseProxy && !self.server.tls_bind.is_empty() {
-            return Err(ConfigError::ConflictingTlsListener);
         }
         let mut candidate_ids = std::collections::HashSet::new();
         for candidate in &self.transport.candidates {
             let (id, addr) = match candidate {
-                TransportCandidate::Udp { id, address } | TransportCandidate::Tcp { id, address } | TransportCandidate::Tls { id, address, .. } => (id, address),
+                TransportCandidate::Udp { id, address } => (id, address),
             };
             if id.trim().is_empty() || !candidate_ids.insert(id) {
                 return Err(ConfigError::InvalidCandidateId(id.clone()));
@@ -321,18 +274,13 @@ pub fn choose_transport_with_policy<'a>(
     policy: crate::AdaptivePolicy,
 ) -> Option<(&'a TransportCandidate, PathQuality)> {
     use crate::TransportKind;
-    let allowed = |candidate: &TransportCandidate| match (mode, candidate) {
-        (TransportMode::Auto, _) => true,
-        (TransportMode::Udp, TransportCandidate::Udp { .. }) => true,
-        (TransportMode::Tcp, TransportCandidate::Tcp { .. }) => true,
-        (TransportMode::Tls, TransportCandidate::Tls { .. }) => true,
-        _ => false,
+    let allowed = |candidate: &TransportCandidate| match mode {
+        TransportMode::Auto => true,
+        TransportMode::Udp => matches!(candidate, TransportCandidate::Udp { .. }),
     };
     let quality_for = |candidate: &TransportCandidate| {
         let (kind, id) = match candidate {
             TransportCandidate::Udp { id, .. } => (TransportKind::Udp, id),
-            TransportCandidate::Tcp { id, .. } => (TransportKind::Tcp, id),
-            TransportCandidate::Tls { id, .. } => (TransportKind::Tls, id),
         };
         quality.iter().find(|(candidate_id, candidate_kind, q)| {
             candidate_id == id && *candidate_kind == kind && q.reachable
@@ -345,7 +293,7 @@ pub fn choose_transport_with_policy<'a>(
         .min_by(|(_, a), (_, b)| score(*a).total_cmp(&score(*b)))?;
     if let Some(current_id) = current_candidate_id {
         if let Some(current) = candidates.iter().find(|c| match c {
-            TransportCandidate::Udp { id, .. } | TransportCandidate::Tcp { id, .. } | TransportCandidate::Tls { id, .. } => id == current_id,
+            TransportCandidate::Udp { id, .. } => id == current_id,
         }).filter(|c| allowed(c)).and_then(|c| quality_for(c).map(|q| (c, q))) {
             if current.0.id() == best.0.id() || score(best.1) >= score(current.1) * (1.0 - policy.hysteresis) {
                 return Some(current);
@@ -358,7 +306,7 @@ pub fn choose_transport_with_policy<'a>(
 impl TransportCandidate {
     pub fn id(&self) -> &str {
         match self {
-            Self::Udp { id, .. } | Self::Tcp { id, .. } | Self::Tls { id, .. } => id,
+            Self::Udp { id, .. } => id,
         }
     }
 }
@@ -372,7 +320,6 @@ mod config_tests {
     fn default_config_validates_and_serializes() {
         let mut cfg = AppConfig::default();
         cfg.security.tls_termination = TlsTermination::Disabled;
-        cfg.server.tls_bind.clear();
         cfg.validate().unwrap();
         let text = toml::to_string_pretty(&cfg).unwrap();
         let loaded: AppConfig = toml::from_str(&text).unwrap();
@@ -381,10 +328,7 @@ mod config_tests {
 
     #[test]
     fn default_configuration_can_be_written_and_loaded() {
-        let mut config = AppConfig::default();
-        config.server.tls_bind.clear();
-        config.server.tls_cert_path = Some(PathBuf::from("cert.pem"));
-        config.server.tls_key_path = Some(PathBuf::from("key.pem"));
+        let config = AppConfig::default();
         let dir = std::env::temp_dir().join(format!("magic-lan-config-test-{}", std::process::id()));
         let path = dir.join("magic-lan.toml");
         std::fs::create_dir_all(&dir).unwrap();
@@ -407,16 +351,6 @@ mod config_tests {
         ];
         let (selected, _) = choose_transport_with_policy(TransportMode::Auto, &candidates, &quality, Some("udp-a"), crate::AdaptivePolicy::default()).unwrap();
         assert_eq!(selected.id(), "udp-a");
-    }
-
-    #[test]
-    fn reverse_proxy_mode_disables_application_tls_listener() {
-        let mut cfg = AppConfig::default();
-        cfg.security.tls_termination = TlsTermination::ReverseProxy;
-        cfg.server.tls_bind.clear();
-        cfg.validate().unwrap();
-        cfg.server.tls_bind = "0.0.0.0:443".into();
-        assert!(matches!(cfg.validate(), Err(ConfigError::ConflictingTlsListener)));
     }
 
     #[test]

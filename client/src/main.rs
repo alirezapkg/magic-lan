@@ -80,9 +80,7 @@ impl RustLanApp {
         visuals.selection.bg_fill = egui::Color32::from_rgb(58, 105, 205);
         cc.egui_ctx.set_visuals(visuals);
         let server_address = config.transport.candidates.first().map(|candidate| match candidate {
-            magic_lan_common::TransportCandidate::Udp { address, .. }
-            | magic_lan_common::TransportCandidate::Tcp { address, .. }
-            | magic_lan_common::TransportCandidate::Tls { address, .. } => address.clone(),
+            magic_lan_common::TransportCandidate::Udp { address, .. } => address.clone(),
         }).unwrap_or_default();
         let username = "user".to_string();
         let password = config.security.token.clone().unwrap_or_default();
@@ -172,18 +170,10 @@ impl eframe::App for RustLanApp {
                         ui.label(egui::RichText::new("TRANSPORT").size(10.0).strong().color(egui::Color32::from_rgb(143, 158, 184)));
                         ui.add_space(6.0);
                         egui::ComboBox::from_id_salt("transport_mode")
-                            .selected_text(match self.transport_mode {
-                                TransportMode::Auto => "Automatic — best available path",
-                                TransportMode::Udp => "UDP — lowest latency",
-                                TransportMode::Tcp => "TCP — firewall friendly",
-                                TransportMode::Tls => "TLS — encrypted / stealth",
-                            })
+                            .selected_text("UDP — lowest latency")
                             .width(ui.available_width())
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.transport_mode, TransportMode::Auto, "Automatic — best available path");
                                 ui.selectable_value(&mut self.transport_mode, TransportMode::Udp, "UDP — lowest latency");
-                                ui.selectable_value(&mut self.transport_mode, TransportMode::Tcp, "TCP — firewall friendly");
-                                ui.selectable_value(&mut self.transport_mode, TransportMode::Tls, "TLS — encrypted / stealth");
                             });
                         ui.add_space(22.0);
                         let action = if self.status.connected { "Disconnect" } else { "Test paths and connect" };
@@ -259,7 +249,7 @@ impl RustLanApp {
 }
 
 async fn run_cli(config: AppConfig, username: String, password: String) {
-    use engine::{ClientStatus, EngineCommand, EngineEvent};
+    use engine::{EngineCommand, EngineEvent};
     let (cmd_tx, mut event_rx) = engine::start_engine(config.clone());
     let _ = cmd_tx.send(EngineCommand::Connect { username, password, mode: config.transport.mode }).await;
     while let Some(ev) = event_rx.recv().await {

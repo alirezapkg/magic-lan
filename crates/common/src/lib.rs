@@ -175,7 +175,7 @@ mod tests {
             password: "secret".into(),
             requested_ip: Some(Ipv4Addr::new(192, 168, 2, 5)),
             client_name: "player".into(),
-            transports: vec![TransportKind::Udp, TransportKind::Tcp],
+            transports: vec![TransportKind::Udp],
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(serde_json::from_str::<HandshakeRequest>(&json).unwrap(), request);

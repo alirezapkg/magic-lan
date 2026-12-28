@@ -1,27 +1,16 @@
-# RustLAN client configuration
-# Copy beside magic-lan-client as magic-lan.toml. The GUI asks for room token at connect time.
+# MagicLAN client configuration
 
 [network]
 subnet = "192.168.77.0/24"
 mtu = 1400
-
-[server]
-udp_bind = ""
-tcp_bind = ""
-tls_bind = ""
-max_clients = 128
-tls_cert_path = ""
-tls_key_path = ""
 
 [transport]
 mode = "auto"
 probe_interval_secs = 30
 candidates = [
   { kind = "udp", config = { id = "udp-primary", address = "game.example.net:42000" } },
-  { kind = "tcp", config = { id = "tcp-primary", address = "game.example.net:42000" } },
-  { kind = "tls", config = { id = "tls-primary", address = "game.example.net:42000", server_name = "game.example.net" } },
 ]
 
 [security]
-require_token = true
+require_token = false
 tls_termination = "disabled"
